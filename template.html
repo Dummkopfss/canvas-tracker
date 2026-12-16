@@ -1,0 +1,825 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Canvas Grade Tracker</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #181616;
+    --raise: #1f1c1c;
+    --well: #262222;
+    --line: #332e2e;
+    --line2: #4a4343;
+    --text: #dcd7ba;
+    --soft: #c5c9c5;
+    --muted: #8a9a8a;
+    --green: #98bb6c;
+    --blue: #7fb4ca;
+    --teal: #8ea4a2;
+    --orange: #e6c384;
+    --red: #e46876;
+    --focus: #a3d4d5;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, ui-serif, Georgia, serif;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+    --cols: minmax(13rem, 1fr) 2.6rem minmax(6rem, 8.5rem) 5.6rem 4rem 6rem;
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); }
+  body { margin: 0; background: var(--bg); color: var(--soft); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 0 clamp(16px, 3.2vw, 44px); }
+  button { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  .link { background: none; border: 0; padding: .15rem 0; color: var(--muted); cursor: pointer; font-size: .86rem; text-decoration: underline; text-decoration-color: var(--line2); text-underline-offset: 4px; }
+  .link:hover, .link[aria-pressed="true"] { color: var(--text); }
+  .link[aria-pressed="true"] { text-decoration-color: var(--teal); }
+  h1, h2 { margin: 0; color: var(--text); font-family: var(--serif); font-weight: 600; text-wrap: balance; }
+
+  /* Masthead */
+  .mast { display: flex; justify-content: space-between; align-items: flex-end; gap: 1.5rem 3rem; flex-wrap: wrap; padding: 2.4rem 0 1.5rem; border-bottom: 1px solid var(--line); }
+  h1 { font-size: clamp(1.8rem, 3.2vw, 2.4rem); line-height: 1.1; letter-spacing: -.01em; }
+  .term { display: inline-flex; align-items: baseline; gap: .6rem; margin-top: .7rem; color: var(--muted); font-size: .9rem; }
+  .term[hidden] { display: none; }
+  select { appearance: none; background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238a9a8a' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right .1rem center; border: 0; border-bottom: 1px dashed var(--line2); border-radius: 0; color: var(--text); font: inherit; padding: .1rem 1.3rem .1rem 0; cursor: pointer; }
+  select:hover { border-bottom-color: var(--teal); }
+  select option { background: var(--raise); color: var(--text); }
+  .warn { margin: .8rem 0 0; color: var(--orange); font-size: .88rem; }
+  .warn[hidden], [hidden] { display: none !important; }
+  .gpa { text-align: right; }
+  .gpa-val { color: var(--text); font: 600 clamp(3rem, 6vw, 4.2rem)/1 var(--serif); font-variant-numeric: lining-nums tabular-nums; letter-spacing: -.02em; }
+  .gpa-val.sim { color: var(--orange); }
+  .gpa-meta { margin-top: .45rem; color: var(--muted); font-size: .88rem; }
+  .gpa-sim { margin-top: .15rem; color: var(--orange); font-size: .88rem; }
+
+  /* Course table */
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 17.5rem; gap: clamp(2rem, 4.5vw, 4rem); padding: 1.8rem 0 3rem; align-items: start; }
+  .bar { display: flex; justify-content: space-between; align-items: baseline; gap: .8rem 1.5rem; flex-wrap: wrap; margin-bottom: .9rem; }
+  .bar h2 { font-size: 1.25rem; }
+  .tools { display: flex; align-items: baseline; gap: .4rem 1.1rem; flex-wrap: wrap; color: var(--muted); font-size: .86rem; }
+  .tools-g { display: inline-flex; align-items: baseline; gap: .8rem; }
+  .cols, .head { display: grid; grid-template-columns: var(--cols); column-gap: 1.1rem; align-items: center; }
+  .cols { padding: .5rem 0; border-bottom: 1px solid var(--line2); color: var(--muted); font-size: .78rem; }
+  .cols span:nth-child(2) { text-align: center; }
+  .cols span:nth-child(5), .cols span:nth-child(6) { text-align: right; }
+  .course { --tone: var(--muted); border-bottom: 1px solid var(--line); }
+  .course[data-tier="a"] { --tone: var(--green); }
+  .course[data-tier="b"] { --tone: var(--blue); }
+  .course[data-tier="c"] { --tone: var(--orange); }
+  .course[data-tier="d"] { --tone: var(--red); }
+  .course[data-tier="t"] { --tone: var(--teal); }
+  .head { grid-template-areas: "name units track grade pct next"; }
+  summary.head { padding: .85rem 0; cursor: pointer; list-style: none; }
+  summary.head::-webkit-details-marker { display: none; }
+  summary.head:hover { background: rgba(255, 255, 255, .025); }
+  .name { grid-area: name; display: flex; align-items: baseline; gap: .6rem; min-width: 0; }
+  .chev { flex: none; align-self: center; width: .42rem; height: .42rem; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); transform: rotate(-45deg); transition: transform .15s ease; }
+  details[open] > summary .chev { transform: rotate(45deg); }
+  .code { flex: none; color: var(--text); font-size: .86rem; }
+  .title { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.35; color: var(--soft); }
+  .pf { flex: none; color: var(--teal); font-size: .8rem; font-style: italic; }
+  .simdot { display: none; flex: none; align-self: center; width: .4rem; height: .4rem; border-radius: 50%; background: var(--orange); }
+  .course.sim .simdot { display: inline-block; }
+  .units { grid-area: units; text-align: center; color: var(--muted); font-size: .85rem; }
+  .grade { grid-area: grade; font-size: .9rem; color: var(--tone); white-space: nowrap; }
+  .grade .q { margin-left: .45rem; color: var(--muted); }
+  .pct { grid-area: pct; text-align: right; color: var(--soft); font-size: .85rem; white-space: nowrap; }
+  .next { grid-area: next; text-align: right; color: var(--muted); font-size: .8rem; white-space: nowrap; }
+  .track { grid-area: track; position: relative; display: block; height: 1.2rem; color: var(--tone); }
+  .track::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: var(--line2); }
+  .track .band { position: absolute; top: 50%; height: 10px; transform: translateY(-50%); background: currentColor; opacity: .16; }
+  .track .tick { position: absolute; top: 28%; bottom: 28%; width: 1px; background: var(--line2); }
+  .track .fill { position: absolute; left: 0; top: 50%; height: 2px; transform: translateY(-50%); background: currentColor; transition: width .2s ease; }
+  .track .dot { position: absolute; top: 50%; width: 9px; height: 9px; border-radius: 50%; background: currentColor; transform: translate(-50%, -50%); box-shadow: 0 0 0 3px var(--bg); transition: left .2s ease; }
+  .more { padding-top: .6rem; }
+  .more .link { margin-top: .4rem; }
+
+  /* Course detail */
+  .body { margin: 0 0 1.3rem .2rem; padding: .1rem 0 0 1.5rem; border-left: 1px solid var(--line); }
+  .grp { margin-top: 1rem; }
+  .grp:first-child { margin-top: .2rem; }
+  .grp-head { display: flex; justify-content: space-between; gap: 1rem; padding-bottom: .35rem; border-bottom: 1px solid var(--line2); color: var(--muted); font-size: .82rem; }
+  .grp-head b { color: var(--text); font-weight: 600; }
+  .grp-head .num { color: var(--soft); }
+  .asg { display: grid; grid-template-columns: minmax(0, 1fr) 6rem 9.5rem 6.6rem; align-items: center; gap: .2rem 1rem; padding: .45rem 0 .45rem .6rem; border-bottom: 1px solid rgba(255, 255, 255, .05); box-shadow: inset 2px 0 0 transparent; }
+  .asg.sim { box-shadow: inset 2px 0 0 var(--orange); }
+  .a-name { min-width: 0; color: var(--text); }
+  .a-name a { color: inherit; text-decoration: underline; text-decoration-color: var(--line2); text-underline-offset: 3px; }
+  .a-name a:hover { text-decoration-color: var(--teal); }
+  .asg.is-dropped .a-name > a, .asg.is-dropped .a-name > span:first-child { text-decoration: line-through; text-decoration-color: var(--muted); opacity: .6; }
+  .drop-tag { margin-left: .5rem; color: var(--muted); font-size: .78rem; font-style: italic; }
+  .score { color: var(--soft); font-size: .84rem; text-align: right; }
+  .score.none { color: var(--muted); }
+  .due-at { color: var(--muted); font-size: .8rem; }
+  .wi { width: 100%; padding: .32rem .5rem; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 4px; font: .85rem var(--mono); text-align: right; }
+  .wi::placeholder { color: var(--muted); opacity: .7; font-family: system-ui, sans-serif; font-size: .78rem; }
+  .wi:hover { border-color: var(--line2); }
+  .wi.on { border-color: var(--orange); color: var(--orange); }
+  .reach { margin: .9rem 0 0; color: var(--soft); font-size: .88rem; max-width: 62ch; }
+  .reach strong { color: var(--text); font-weight: 600; }
+
+  /* Side rail and footer */
+  .rail h2 { font-size: 1.25rem; }
+  .rail-sub { margin: .2rem 0 1rem; color: var(--muted); font-size: .86rem; }
+  .due { margin: 0; padding: 0; list-style: none; display: grid; gap: 1.1rem; }
+  .due li { display: grid; gap: .1rem; padding-left: .9rem; border-left: 2px solid var(--line2); }
+  .due li.soon { border-left-color: var(--orange); }
+  .rel { color: var(--text); font-size: .86rem; }
+  .due li.soon .rel { color: var(--orange); }
+  .what { color: var(--soft); }
+  .where { color: var(--muted); font-size: .8rem; }
+  .empty { margin: 0; color: var(--muted); font-size: .9rem; }
+  footer { padding: 1.2rem 0 2.5rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .8rem; }
+  footer p { margin: 0 0 .25rem; }
+
+  /* Narrow screens */
+  @media (max-width: 980px) {
+    .layout { grid-template-columns: minmax(0, 1fr); }
+    .rail { order: -1; }
+  }
+  @media (max-width: 720px) {
+    .cols { display: none; }
+    .head { grid-template-columns: minmax(0, 1fr) auto auto; grid-template-areas: "name name grade" "track track track" "units pct next"; row-gap: .3rem; }
+    .units { text-align: left; }
+    .units::after { content: " units"; }
+    .asg { grid-template-columns: minmax(0, 1fr) 6.6rem; grid-template-areas: "n i" "s i" "d i"; }
+    .asg .a-name { grid-area: n; }
+    .asg .score { grid-area: s; text-align: left; }
+    .asg .due-at { grid-area: d; }
+    .asg .wi { grid-area: i; }
+    .body { padding-left: .9rem; }
+    .gpa { text-align: left; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="mast">
+    <div>
+      <h1>Grades</h1>
+      <label class="term" id="term-wrap" for="term"><span>Term</span><select id="term"></select></label>
+      <p class="warn" id="warn" role="status" hidden></p>
+    </div>
+    <div class="gpa" aria-live="polite">
+      <div class="gpa-val num" id="gpa">–</div>
+      <div class="gpa-meta" id="gpa-meta"></div>
+      <div class="gpa-sim" id="gpa-sim" hidden></div>
+    </div>
+  </header>
+
+  <div class="layout">
+    <main>
+      <div class="bar">
+        <h2>Courses</h2>
+        <div class="tools">
+          <span class="tools-g" role="group" aria-label="Sort courses">
+            <span>Sort</span>
+            <button class="link" type="button" data-sort="code" aria-pressed="true">Course</button>
+            <button class="link" type="button" data-sort="grade" aria-pressed="false">Grade</button>
+            <button class="link" type="button" data-sort="cutoff" aria-pressed="false">Near a cutoff</button>
+          </span>
+          <button class="link" type="button" id="expand">Expand all</button>
+        </div>
+      </div>
+      <div class="cols" aria-hidden="true">
+        <span>Course</span><span>Units</span><span>Standing, cutoffs ticked</span><span>Grade</span><span>%</span><span>Next</span>
+      </div>
+      <div id="list"></div>
+      <div class="more"><button class="link" type="button" id="hidden-toggle" aria-pressed="false" hidden></button></div>
+    </main>
+
+    <aside class="rail" aria-labelledby="due-h">
+      <h2 id="due-h">Due next</h2>
+      <p class="rail-sub" id="due-sub"></p>
+      <ol class="due" id="due"></ol>
+      <p class="empty" id="due-empty" hidden></p>
+    </aside>
+  </div>
+
+  <footer>
+    <p id="synced"></p>
+    <p>What-if scores stay in this browser. Hidden courses are left out of the GPA, the course count, and the due list until you show them.</p>
+    <p id="store-warn" hidden></p>
+  </footer>
+</div>
+
+<script id="grade-data" type="application/json">__GRADE_DATA__</script>
+
+<script>
+"use strict";
+
+/* ---------- pure grade engine (exported for Node tests) ---------- */
+function buildGradeEngine(rawScale) {
+  const scale = [...rawScale].sort((a, b) => b.minimum - a.minimum);
+  const gradeFor = p => scale.find(s => p >= s.minimum) || scale.at(-1);
+  const nextTier = p => [...scale].reverse().find(s => s.minimum > p) || null;
+  const tierOf = letter => ({ A: "a", B: "b", C: "c" })[String(letter).trim()[0]?.toUpperCase()] || "d";
+
+  function compute(course, scoreOf) {
+    const groupMap = course.groupMap || new Map((course.groups || []).map(g => [String(g.id), g]));
+    const byGroup = new Map();
+    for (const a of course.assignments || []) {
+      const s = scoreOf(a);
+      if (s === null || s === undefined || !Number.isFinite(s)) continue;
+      const gid = String(a.group_id);
+      if (!byGroup.has(gid)) byGroup.set(gid, []);
+      byGroup.get(gid).push({ a, s });
+    }
+    const groupPct = new Map();
+    const dropped = new Set();
+    const parts = [];
+    for (const [gid, items] of byGroup) {
+      const rawGroup = groupMap.get(gid) || { weight: 0, drop_lowest: 0, drop_highest: 0, never_drop: [] };
+      const neverDrop = rawGroup.never_drop instanceof Set
+        ? rawGroup.never_drop
+        : new Set((rawGroup.never_drop || []).map(String));
+      const ratio = i => (i.a.points_possible > 0 ? i.s / i.a.points_possible : 0);
+      const droppable = items.filter(i => !neverDrop.has(String(i.a.id))).sort((x, y) => ratio(x) - ratio(y));
+      /* Never drop the last remaining item in a group, matching Canvas behavior. */
+      const maxDrop = Math.max(0, items.length - 1);
+      const nLow = Math.min(rawGroup.drop_lowest || 0, droppable.length, maxDrop);
+      const nHigh = Math.min(rawGroup.drop_highest || 0, droppable.length - nLow, maxDrop - nLow);
+      const out = new Set([
+        ...droppable.slice(0, nLow),
+        ...(nHigh > 0 ? droppable.slice(droppable.length - nHigh) : []),
+      ]);
+      for (const i of out) dropped.add(String(i.a.id));
+      const kept = items.filter(i => !out.has(i));
+      const possible = kept.reduce((t, i) => t + i.a.points_possible, 0);
+      if (possible <= 0) continue;
+      const earned = kept.reduce((t, i) => t + i.s, 0);
+      groupPct.set(gid, (earned / possible) * 100);
+      parts.push({ pct: (earned / possible) * 100, w: Number(rawGroup.weight) || 0, earned, possible });
+    }
+    if (!parts.length) return { percent: null, grade: null, groupPct, dropped };
+    let percent = null;
+    if (course.weighted_groups) {
+      const weighted = parts.filter(p => p.w > 0);
+      const total = weighted.reduce((t, p) => t + p.w, 0);
+      if (total) percent = weighted.reduce((t, p) => t + p.pct * p.w, 0) / total;
+    } else {
+      const possible = parts.reduce((t, p) => t + p.possible, 0);
+      if (possible) percent = (parts.reduce((t, p) => t + p.earned, 0) / possible) * 100;
+    }
+    return { percent, grade: percent === null ? null : gradeFor(percent), groupPct, dropped };
+  }
+
+  function needed(course, targetMin, effectiveFn) {
+    const open = (course.assignments || []).filter(a => effectiveFn(a) === null);
+    if (!open.length) return null;
+    const at = pct => compute(course, a => {
+      const e = effectiveFn(a);
+      return e === null ? (a.points_possible * pct) / 100 : e;
+    }).percent ?? -1;
+    const ceiling = at(100);
+    if (ceiling < targetMin) return { count: open.length, reachable: false, ceiling };
+    let lo = 0, hi = 100;
+    for (let i = 0; i < 40; i++) {
+      const mid = (lo + hi) / 2;
+      if (at(mid) >= targetMin) hi = mid; else lo = mid;
+    }
+    return { count: open.length, reachable: true, pct: hi };
+  }
+
+  return { scale, gradeFor, nextTier, tierOf, compute, needed };
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { buildGradeEngine };
+}
+
+if (typeof document !== "undefined") {
+  /* ---------- data ---------- */
+  const DATA = JSON.parse(document.getElementById("grade-data").textContent);
+  const DAY = 86400000;
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const engine = buildGradeEngine(DATA.scale);
+  const { nextTier, tierOf, compute } = engine;
+
+  for (const c of DATA.courses) {
+    c.id = String(c.id);
+    c.term = c.term || "Other";
+    c.code = (c.code || "").trim();
+    c.title = (c.title || c.name || `Course ${c.id}`).trim();
+    c.groups = (c.groups || []).map(g => ({
+      ...g,
+      id: String(g.id),
+      never_drop: new Set((g.never_drop || []).map(String)),
+    }));
+    c.groupMap = new Map(c.groups.map(g => [g.id, g]));
+    for (const a of c.assignments || []) {
+      a.id = String(a.id);
+      a.group_id = String(a.group_id);
+    }
+  }
+  const key = (c, a) => `${c.id}:${a.id}`;
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const sameYear = t => new Date(t).getFullYear() === new Date().getFullYear();
+  const fmtDate = iso => {
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t)) return "invalid date";
+    const opts = { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" };
+    if (!sameYear(t)) opts.year = "numeric";
+    return new Intl.DateTimeFormat(undefined, opts).format(t);
+  };
+  const fmtDay = t => new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(t);
+  const rel = t => {
+    const diffMs = Math.max(0, t - Date.now());
+    const mins = Math.floor(diffMs / 60000);
+    if (mins < 60) return `in ${Math.max(mins, 1)} min`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `in ${hours} h`;
+    const days = Math.floor(hours / 24);
+    const remHours = hours % 24;
+    if (days === 1 && remHours === 0) return "tomorrow";
+    return remHours > 0 ? `in ${days} d ${remHours} h` : `in ${days} days`;
+  };
+  const safeUrl = raw => {
+    try {
+      const u = new URL(raw);
+      return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
+    } catch {
+      return null;
+    }
+  };
+
+  /* ---------- what-if scores (persisted locally in this browser) ---------- */
+  const STORE = "canvas-tracker:whatif:v2";
+  const validKeys = new Set(DATA.courses.flatMap(c => c.assignments.map(a => key(c, a))));
+  const whatIf = new Map();
+  let storageOk = true;
+  try {
+    const raw = localStorage.getItem(STORE);
+    if (raw !== null) {
+      const saved = JSON.parse(raw);
+      if (Array.isArray(saved)) {
+        let pruned = false;
+        for (const [k, v] of saved) {
+          if (validKeys.has(k) && typeof v === "number" && Number.isFinite(v) && v >= 0) {
+            whatIf.set(k, v);
+          } else {
+            pruned = true;
+          }
+        }
+        if (pruned) {
+          if (whatIf.size === 0) localStorage.removeItem(STORE);
+          else localStorage.setItem(STORE, JSON.stringify([...whatIf]));
+        }
+      }
+    }
+  } catch (err) {
+    storageOk = false;
+    console.warn("What-if storage is unavailable:", err);
+  }
+  function persist() {
+    try {
+      if (whatIf.size === 0) localStorage.removeItem(STORE);
+      else localStorage.setItem(STORE, JSON.stringify([...whatIf]));
+    } catch (err) {
+      storageOk = false;
+      $("#store-warn").hidden = false;
+      $("#store-warn").textContent = "This browser would not save your what-if scores, so they will be gone after a reload.";
+    }
+  }
+  const effective = (c, a) => (whatIf.has(key(c, a)) ? whatIf.get(key(c, a)) : a.score);
+
+  const gpaOf = (courses, scoreFn) => {
+    let units = 0, points = 0;
+    for (const c of courses) {
+      if (!c.include_in_gpa || !(c.units > 0)) continue;
+      const res = compute(c, scoreFn(c));
+      if (res.percent === null) continue;
+      units += c.units;
+      points += res.grade.qpa * c.units;
+    }
+    return units ? { gpa: points / units, units } : null;
+  };
+
+  /* ---------- state ---------- */
+  const termMap = new Map();
+  for (const c of DATA.courses) {
+    const start = c.term_start || "";
+    if (!termMap.has(c.term) || (start && (!termMap.get(c.term) || start < termMap.get(c.term)))) {
+      termMap.set(c.term, start);
+    }
+  }
+  const terms = [...termMap].map(([name, start]) => ({ name, start }))
+    .sort((a, b) => b.start.localeCompare(a.start) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const activeTerms = terms.filter(t => DATA.courses.some(c => c.term === t.name && !c.hidden));
+  const defaultTerm = activeTerms[0]?.name || terms[0]?.name || "ALL";
+  const state = { term: defaultTerm, sort: "code", showHidden: false, open: new Set() };
+  const refs = new Map();
+
+  const inTerm = () => DATA.courses.filter(c => state.term === "ALL" || c.term === state.term);
+  const visible = () => inTerm().filter(c => state.showHidden || !c.hidden);
+
+  /* ---------- building the page ---------- */
+  const LO = 70;
+  const pos = p => Math.max(0, Math.min(1, (p - LO) / (100 - LO))) * 100;
+
+  function buildTrack(c) {
+    const root = document.createElement("span");
+    root.className = "track";
+    root.setAttribute("aria-hidden", "true");
+    if (c.include_in_gpa) {
+      for (const s of engine.scale) {
+        if (s.minimum > LO && s.minimum < 100) {
+          const t = document.createElement("i");
+          t.className = "tick";
+          t.style.left = `${pos(s.minimum)}%`;
+          root.append(t);
+        }
+      }
+    }
+    const band = document.createElement("i"); band.className = "band";
+    const fill = document.createElement("i"); fill.className = "fill";
+    const dot = document.createElement("i"); dot.className = "dot";
+    root.append(band, fill, dot);
+    return { root, band, fill, dot };
+  }
+
+  function buildCourse(c) {
+    const r = {};
+    const d = document.createElement("details");
+    d.className = "course";
+    d.dataset.id = c.id;
+    d.open = state.open.has(c.id);
+    d.addEventListener("toggle", () => {
+      if (d.open) state.open.add(c.id); else state.open.delete(c.id);
+      syncExpand();
+    });
+
+    const sum = document.createElement("summary");
+    sum.className = "head";
+
+    const name = document.createElement("span");
+    name.className = "name";
+    const chev = document.createElement("span");
+    chev.className = "chev";
+    chev.setAttribute("aria-hidden", "true");
+    name.append(chev);
+    if (c.code) {
+      const code = document.createElement("span");
+      code.className = "code num";
+      code.textContent = c.code;
+      name.append(code);
+    }
+    const title = document.createElement("span");
+    title.className = "title";
+    title.textContent = c.title;
+    title.title = c.title;
+    const dot = document.createElement("span");
+    dot.className = "simdot";
+    dot.title = "Has what-if scores";
+    name.append(title, dot);
+    if (!c.include_in_gpa) {
+      const pf = document.createElement("span");
+      pf.className = "pf";
+      pf.textContent = "pass/fail";
+      name.append(pf);
+    }
+    const units = document.createElement("span");
+    units.className = "units num";
+    units.textContent = c.include_in_gpa ? c.units : "–";
+    units.title = plural(c.units, "unit");
+
+    r.track = buildTrack(c);
+    r.grade = document.createElement("span"); r.grade.className = "grade num";
+    r.letter = document.createElement("span"); r.qpa = document.createElement("span"); r.qpa.className = "q";
+    r.grade.append(r.letter, r.qpa);
+    r.pct = document.createElement("span"); r.pct.className = "pct num";
+    r.next = document.createElement("span"); r.next.className = "next num";
+    sum.append(name, units, r.track.root, r.grade, r.pct, r.next);
+    d.append(sum);
+
+    const body = document.createElement("div");
+    body.className = "body";
+    r.groups = new Map();
+    r.rows = new Map();
+    const gids = [...new Set([...c.groups.map(g => g.id), ...c.assignments.map(a => a.group_id)])];
+    for (const gid of gids) {
+      const items = c.assignments.filter(a => a.group_id === gid);
+      if (!items.length) continue;
+      const g = c.groupMap.get(gid) || { name: "Other", weight: 0, drop_lowest: 0, drop_highest: 0 };
+      const grp = document.createElement("section");
+      grp.className = "grp";
+      const head = document.createElement("div");
+      head.className = "grp-head";
+      const left = document.createElement("b"); left.textContent = g.name;
+      const bits = [];
+      if (c.weighted_groups) bits.push(`${g.weight}% of grade`);
+      if (g.drop_lowest) bits.push(`drops lowest ${g.drop_lowest}`);
+      if (g.drop_highest) bits.push(`drops highest ${g.drop_highest}`);
+      const right = document.createElement("span");
+      right.append(bits.length ? `${bits.join(" · ")} · ` : "");
+      const gp = document.createElement("span"); gp.className = "num"; gp.textContent = "–";
+      right.append(gp);
+      head.append(left, right);
+      grp.append(head);
+      r.groups.set(gid, gp);
+
+      for (const a of items) {
+        const k = key(c, a);
+        const row = document.createElement("div");
+        row.className = "asg";
+        const nm = document.createElement("div"); nm.className = "a-name";
+        const href = a.html_url ? safeUrl(a.html_url) : null;
+        const label = document.createElement(href ? "a" : "span");
+        label.textContent = a.name;
+        if (href) { label.href = href; label.rel = "noopener noreferrer"; label.target = "_blank"; }
+        const tag = document.createElement("span"); tag.className = "drop-tag"; tag.textContent = "dropped"; tag.hidden = true;
+        nm.append(label, tag);
+        const score = document.createElement("span");
+        score.className = a.score === null ? "score num none" : "score num";
+        score.textContent = a.score === null ? `– / ${a.points_possible}` : `${a.score} / ${a.points_possible}`;
+        score.title = a.score === null ? "Not graded yet" : "Graded score";
+        const due = document.createElement("span");
+        due.className = "due-at";
+        due.textContent = a.due_at ? `due ${fmtDate(a.due_at)}` : "no due date";
+        const input = document.createElement("input");
+        input.className = "wi num";
+        input.type = "number"; input.min = "0"; input.step = "any"; input.inputMode = "decimal";
+        input.placeholder = "what if";
+        input.id = `wi-${c.id}-${a.id}`;
+        input.setAttribute("aria-label", `What-if score for ${a.name}, out of ${a.points_possible}`);
+        input.value = whatIf.has(k) ? whatIf.get(k) : "";
+        const mark = on => { row.classList.toggle("sim", on); input.classList.toggle("on", on); };
+        mark(whatIf.has(k));
+        input.addEventListener("input", () => {
+          const t = input.value.trim();
+          const n = Number(t);
+          if (t === "" || !Number.isFinite(n) || n < 0) whatIf.delete(k); else whatIf.set(k, n);
+          mark(whatIf.has(k));
+          persist();
+          update();
+        });
+        row.append(nm, score, due, input);
+        grp.append(row);
+        r.rows.set(a.id, { row, tag });
+      }
+      body.append(grp);
+    }
+    r.reach = document.createElement("p"); r.reach.className = "reach";
+    body.append(r.reach);
+    d.append(body);
+    r.el = d;
+    refs.set(c.id, r);
+    return d;
+  }
+
+  function sortedCourses(vis) {
+    const meta = c => {
+      const res = compute(c, a => effective(c, a));
+      const nxt = res.percent === null ? null : nextTier(res.percent);
+      return {
+        pct: res.percent,
+        gap: res.percent !== null && nxt && c.include_in_gpa ? nxt.minimum - res.percent : Infinity,
+      };
+    };
+    const m = new Map(vis.map(c => [c.id, meta(c)]));
+    const arr = [...vis];
+    if (state.sort === "grade") {
+      arr.sort((a, b) => (m.get(b.id).pct ?? -1) - (m.get(a.id).pct ?? -1));
+    } else if (state.sort === "cutoff") {
+      arr.sort((a, b) => m.get(a.id).gap - m.get(b.id).gap);
+    } else {
+      arr.sort((a, b) => {
+        const aKey = a.code || a.title;
+        const bKey = b.code || b.title;
+        return aKey.localeCompare(bKey, undefined, { numeric: true });
+      });
+    }
+    return arr;
+  }
+
+  function renderDue(vis) {
+    const list = $("#due");
+    list.replaceChildren();
+    const now = Date.now();
+    const open = [];
+    for (const c of vis) {
+      for (const a of c.assignments) {
+        if (!a.due_at || a.score !== null || a.submitted) continue;
+        const t = Date.parse(a.due_at);
+        if (Number.isFinite(t) && t >= now) open.push({ c, a, t });
+      }
+    }
+    open.sort((x, y) => x.t - y.t);
+    const soon = open.filter(x => x.t <= now + 14 * DAY);
+    $("#due-sub").textContent = soon.length
+      ? `${plural(soon.length, "item")} in the next 14 days, not yet graded or submitted.`
+      : "";
+    for (const x of soon) {
+      const li = document.createElement("li");
+      if (x.t - now < 2 * DAY) li.className = "soon";
+      const r1 = document.createElement("span"); r1.className = "rel num"; r1.textContent = rel(x.t);
+      const r2 = document.createElement("span"); r2.className = "what"; r2.textContent = x.a.name;
+      const r3 = document.createElement("span"); r3.className = "where"; r3.textContent = `${x.c.code || x.c.title} · ${fmtDay(x.t)}`;
+      li.append(r1, r2, r3);
+      list.append(li);
+    }
+    const empty = $("#due-empty");
+    empty.hidden = soon.length > 0;
+    if (!soon.length) {
+      const nxt = open[0];
+      empty.textContent = nxt
+        ? `Nothing due in the next 14 days. Next is ${nxt.a.name} (${nxt.c.code || nxt.c.title}), ${rel(nxt.t)}.`
+        : "Nothing due in the next 14 days.";
+    }
+  }
+
+  function build() {
+    refs.clear();
+    const vis = visible();
+    const list = $("#list");
+    list.replaceChildren();
+    for (const c of sortedCourses(vis)) list.append(buildCourse(c));
+
+    const hiddenCount = inTerm().filter(c => c.hidden).length;
+    const hb = $("#hidden-toggle");
+    hb.hidden = hiddenCount === 0;
+    hb.setAttribute("aria-pressed", String(state.showHidden));
+    hb.textContent = state.showHidden ? `Hide non-academic (${hiddenCount})` : `Show non-academic (${hiddenCount})`;
+    for (const b of document.querySelectorAll("[data-sort]")) {
+      b.setAttribute("aria-pressed", String(b.dataset.sort === state.sort));
+    }
+
+    renderDue(vis);
+    syncExpand();
+    update();
+  }
+
+  /* ---------- live updates (no DOM rebuild so typing preserves focus) ---------- */
+  function update() {
+    const vis = visible();
+    let simCount = 0;
+    for (const c of vis) {
+      const r = refs.get(c.id);
+      if (!r) continue;
+      const res = compute(c, a => effective(c, a));
+      const mine = c.assignments.filter(a => whatIf.has(key(c, a))).length;
+      simCount += mine;
+      r.el.classList.toggle("sim", mine > 0);
+
+      for (const [gid, node] of r.groups) {
+        const p = res.groupPct.get(gid);
+        node.textContent = p === undefined ? "–" : `${p.toFixed(1)}%`;
+      }
+      for (const [aid, ref] of r.rows) {
+        const isDropped = res.dropped.has(aid);
+        ref.row.classList.toggle("is-dropped", isDropped);
+        ref.tag.hidden = !isDropped;
+      }
+
+      const t = r.track;
+      if (!c.include_in_gpa) {
+        const total = c.assignments.length;
+        const done = c.assignments.filter(a => effective(c, a) !== null).length;
+        const p = total ? (done / total) * 100 : 0;
+        r.el.dataset.tier = "t";
+        r.letter.textContent = total > 0 && done === total ? "pass" : `${done}/${total}`;
+        r.qpa.textContent = "";
+        r.pct.textContent = `${Math.round(p)}%`;
+        r.next.textContent = total > done ? `${total - done} left` : "complete";
+        t.band.style.width = "0";
+        t.fill.style.width = `${p}%`;
+        t.dot.style.left = `${p}%`;
+        r.reach.textContent = total > done ? `${plural(total - done, "item")} remaining.` : "All items completed.";
+      } else if (res.percent !== null) {
+        const nxt = nextTier(res.percent);
+        r.el.dataset.tier = tierOf(res.grade.letter);
+        r.letter.textContent = res.grade.letter;
+        r.qpa.textContent = res.grade.qpa.toFixed(2);
+        r.pct.textContent = `${res.percent.toFixed(1)}%`;
+        r.next.textContent = nxt ? `+${(nxt.minimum - res.percent).toFixed(1)} to ${nxt.letter}` : "top bracket";
+        const from = pos(res.grade.minimum), to = pos(nxt ? nxt.minimum : 100);
+        t.band.style.left = `${from}%`;
+        t.band.style.width = `${Math.max(0, to - from)}%`;
+        t.fill.style.width = `${pos(res.percent)}%`;
+        t.dot.style.left = `${pos(res.percent)}%`;
+        t.dot.parentElement.title = `${res.percent.toFixed(1)}%`;
+
+        let line;
+        if (!nxt) {
+          line = "Top bracket. Nothing higher to reach.";
+        } else {
+          const n = engine.needed(c, nxt.minimum, a => effective(c, a));
+          if (!n) {
+            line = mine > 0
+              ? `All remaining items have a what-if score (${nxt.letter} is at ${nxt.minimum}%). Change a what-if to see how the grade moves.`
+              : `Every item has a score, so ${nxt.letter} (${nxt.minimum}%) is out of reach.`;
+          } else if (!n.reachable) {
+            line = `${nxt.letter} (${nxt.minimum}%) is out of reach. Full marks on the ${plural(n.count, "ungraded item")} gets you ${n.ceiling.toFixed(1)}%.`;
+          } else {
+            line = `To reach ${nxt.letter} (${nxt.minimum}%), average at least ${(Math.ceil(n.pct * 10) / 10).toFixed(1)}% across the ${plural(n.count, "ungraded item")}.`;
+          }
+        }
+        r.reach.textContent = line;
+      } else {
+        r.el.dataset.tier = "";
+        r.letter.textContent = "–";
+        r.qpa.textContent = "";
+        r.pct.textContent = "";
+        r.next.textContent = "no grades yet";
+        t.band.style.width = "0";
+        t.fill.style.width = "0";
+        t.dot.style.left = "0";
+        r.reach.textContent = "Nothing graded yet.";
+      }
+    }
+
+    /* masthead */
+    const now = gpaOf(vis, c => a => effective(c, a));
+    const base = gpaOf(vis, c => a => a.score);
+    const val = $("#gpa");
+    val.textContent = now ? now.gpa.toFixed(3) : "–";
+    val.classList.toggle("sim", simCount > 0);
+    $("#gpa-meta").textContent = `${DATA.scale_label || "GPA"} · ${now ? plural(now.units, "unit") : "no units"} · ${plural(vis.length, "course")}`;
+    const sim = $("#gpa-sim");
+    if (simCount > 0 && now && base) {
+      const diff = now.gpa - base.gpa;
+      sim.hidden = false;
+      sim.replaceChildren();
+      sim.append(`With ${plural(simCount, "what-if")}. Without them ${base.gpa.toFixed(3)} (${diff >= 0 ? "+" : "−"}${Math.abs(diff).toFixed(3)}). `);
+      const clear = document.createElement("button");
+      clear.type = "button"; clear.className = "link"; clear.textContent = "Clear all";
+      clear.addEventListener("click", clearAll);
+      sim.append(clear);
+    } else {
+      sim.hidden = true;
+    }
+  }
+
+  function clearAll() {
+    whatIf.clear();
+    persist();
+    build();
+  }
+
+  /* ---------- controls ---------- */
+  const termSel = $("#term");
+  if (terms.length > 1) {
+    for (const t of terms) termSel.append(new Option(t.name, t.name));
+    termSel.append(new Option("All terms", "ALL"));
+    termSel.value = state.term;
+    termSel.addEventListener("change", () => {
+      state.term = termSel.value;
+      state.showHidden = false;
+      build();
+    });
+  } else {
+    $("#term-wrap").hidden = true;
+    state.term = "ALL";
+  }
+
+  for (const b of document.querySelectorAll("[data-sort]")) {
+    b.addEventListener("click", () => {
+      state.sort = b.dataset.sort;
+      build();
+    });
+  }
+  $("#hidden-toggle").addEventListener("click", () => {
+    state.showHidden = !state.showHidden;
+    build();
+  });
+
+  const expandBtn = $("#expand");
+  function syncExpand() {
+    const all = [...document.querySelectorAll("#list details")];
+    expandBtn.textContent = all.length && all.every(d => d.open) ? "Collapse all" : "Expand all";
+  }
+  expandBtn.addEventListener("click", () => {
+    const all = [...document.querySelectorAll("#list details")];
+    const open = !all.every(d => d.open);
+    for (const d of all) d.open = open;
+  });
+
+  /* ---------- footer and token notice ---------- */
+  $("#synced").textContent = `Last synced ${fmtDate(DATA.generated_at)}.`;
+  if (DATA.token_expires) {
+    const end = new Date(`${DATA.token_expires}T23:59:59`);
+    const days = Math.floor((end - Date.now()) / DAY);
+    if (days <= 14) {
+      const w = $("#warn");
+      w.hidden = false;
+      w.textContent = days < 0
+        ? `The Canvas token expired on ${DATA.token_expires}. Update the repository secret.`
+        : `The Canvas token expires on ${DATA.token_expires} (${plural(days, "day")} left). Update the repository secret.`;
+    }
+  }
+  if (!storageOk) {
+    $("#store-warn").hidden = false;
+    $("#store-warn").textContent = "This browser would not save your what-if scores, so they will be gone after a reload.";
+  } else {
+    persist();
+  }
+
+  build();
+}
+</script>
+</body>
+</html>

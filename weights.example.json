@@ -1,16 +1,29 @@
 {
   "scale_label": "GPA",
   "scale": [
-    { "minimum": 93.0, "letter": "A", "qpa": 4.0 },
+    { "minimum": 93.0, "letter": "A",  "qpa": 4.0 },
     { "minimum": 90.0, "letter": "A-", "qpa": 3.7 },
     { "minimum": 87.0, "letter": "B+", "qpa": 3.3 },
-    { "minimum": 83.0, "letter": "B", "qpa": 3.0 },
+    { "minimum": 83.0, "letter": "B",  "qpa": 3.0 },
     { "minimum": 80.0, "letter": "B-", "qpa": 2.7 },
     { "minimum": 77.0, "letter": "C+", "qpa": 2.3 },
-    { "minimum": 73.0, "letter": "C", "qpa": 2.0 },
+    { "minimum": 73.0, "letter": "C",  "qpa": 2.0 },
     { "minimum": 70.0, "letter": "C-", "qpa": 1.7 },
-    { "minimum": 60.0, "letter": "D", "qpa": 1.0 },
-    { "minimum": 0.0, "letter": "F", "qpa": 0.0 }
+    { "minimum": 60.0, "letter": "D",  "qpa": 1.0 },
+    { "minimum": 0.0,  "letter": "F",  "qpa": 0.0 }
   ],
-  "courses": {}
+  "courses": {
+    "10001": {
+      "name": "Example Course (auto-populated on first run)",
+      "category": "academic",
+      "units": 3.0,
+      "include_in_gpa": true,
+      "hidden": false,
+      "use_custom_weights": false,
+      "group_weights": {
+        "20001": 40.0,
+        "20002": 60.0
+      }
+    }
+  }
 }
