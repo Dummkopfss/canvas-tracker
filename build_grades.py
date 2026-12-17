@@ -2,6 +2,7 @@ import datetime
 import email.utils
 import http.client
 import json
+import math
 import os
 import re
 import sys
@@ -59,7 +60,6 @@ def write_text_atomically(path: Path, text: str) -> None:
 
 # ── Canvas API ──
 def _pace_rate_limit(headers: http.client.HTTPMessage) -> None:
-    """Pause briefly if Canvas's leaky-bucket rate limit is running low."""
     remaining_raw = headers.get("X-Rate-Limit-Remaining")
     if remaining_raw is None:
         return
@@ -73,7 +73,6 @@ def _pace_rate_limit(headers: http.client.HTTPMessage) -> None:
 
 
 def _is_throttled_403(headers: http.client.HTTPMessage, detail: str) -> bool:
-    """Distinguish Canvas 403 rate-limit throttling from ordinary 403 permission errors."""
     remaining_raw = headers.get("X-Rate-Limit-Remaining")
     if remaining_raw is not None:
         try:
@@ -290,7 +289,6 @@ def load_weights(weights_path: Path = WEIGHTS_PATH) -> dict:
 
 
 def _is_pass_fail_course(course: dict) -> bool:
-    """Detect pass/fail courses from assignment grading types rather than undocumented course fields."""
     grading_types = [
         a.get("grading_type")
         for g in course.get("assignment_groups") or []
@@ -335,7 +333,9 @@ def ensure_course_entries(weights: dict, courses: list[dict]) -> tuple[bool, lis
                 entry["units"] = 3.0
                 changed = True
             if "include_in_gpa" not in entry:
-                entry["include_in_gpa"] = True
+                entry["include_in_gpa"] = not (
+                    entry.get("category") == "non_academic" or bool(entry.get("hidden"))
+                )
                 changed = True
             if "use_custom_weights" not in entry:
                 entry["use_custom_weights"] = False
@@ -435,17 +435,27 @@ def extract_group_and_assignments(
             if assignment_id is None:
                 continue
             raw_possible = assignment.get("points_possible")
-            if raw_possible is None:
+            if raw_possible is None or isinstance(raw_possible, bool):
                 continue
-            points_possible = float(raw_possible)
-            if points_possible <= 0:
+            try:
+                points_possible = float(raw_possible)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(points_possible) or points_possible <= 0:
                 continue
             assignment_id_str = str(assignment_id)
             submission = submissions_by_id.get(assignment_id_str, {})
             if submission.get("excused"):
                 continue
             raw_score = submission.get("score")
-            score = float(raw_score) if raw_score is not None else None
+            if raw_score is None or isinstance(raw_score, bool):
+                score = None
+            else:
+                try:
+                    parsed_score = float(raw_score)
+                except (TypeError, ValueError):
+                    parsed_score = None
+                score = parsed_score if parsed_score is not None and math.isfinite(parsed_score) else None
             workflow_state = str(submission.get("workflow_state") or "")
             submitted = bool(
                 score is not None
@@ -473,12 +483,7 @@ def apply_custom_weights(
     records: list[dict],
     custom_group_weights: dict[str, float],
 ) -> list[dict]:
-    """Override group weights from weights.json (keyed by group ID or name).
-
-    When a course defines Formative / Summative weights in weights.json but Canvas
-    lumps all items into a single 0%-weight group, partition un-weighted assignments
-    into virtual Formative and Summative groups by title prefix.
-    """
+    # Splits a 0%-weight group into virtual FA/SA groups by title prefix when weights.json defines them.
     groups_by_id = {g["id"]: g for g in groups}
     fa_key = next(
         (k for k in custom_group_weights if re.match(r"^\s*formative", k, re.I)),
@@ -547,7 +552,6 @@ def compute_course_percent(
     records: list[dict],
     weighted_groups: bool,
 ) -> float | None:
-    """Compute current course percentage in Python for parity verification against Canvas."""
     group_map = {g["id"]: g for g in groups}
     by_group: dict[str, list[dict]] = {}
     for rec in records:
@@ -595,7 +599,6 @@ def warn_canvas_score_drift(
     computed_pct: float | None,
     use_custom: bool,
 ) -> None:
-    """Warn if our computed percentage drifts from Canvas's reported computed_current_score."""
     if use_custom or computed_pct is None or course.get("hide_final_grades"):
         return
     for enrollment in course.get("enrollments") or []:

@@ -212,7 +212,7 @@
 <script>
 "use strict";
 
-/* ---------- pure grade engine (exported for Node tests) ---------- */
+/* ── Grade engine ── */
 function buildGradeEngine(rawScale) {
   const scale = [...rawScale].sort((a, b) => b.minimum - a.minimum);
   const gradeFor = p => scale.find(s => p >= s.minimum) || scale.at(-1);
@@ -239,7 +239,7 @@ function buildGradeEngine(rawScale) {
         : new Set((rawGroup.never_drop || []).map(String));
       const ratio = i => (i.a.points_possible > 0 ? i.s / i.a.points_possible : 0);
       const droppable = items.filter(i => !neverDrop.has(String(i.a.id))).sort((x, y) => ratio(x) - ratio(y));
-      /* Never drop the last remaining item in a group, matching Canvas behavior. */
+      // Keep at least one item in the group.
       const maxDrop = Math.max(0, items.length - 1);
       const nLow = Math.min(rawGroup.drop_lowest || 0, droppable.length, maxDrop);
       const nHigh = Math.min(rawGroup.drop_highest || 0, droppable.length - nLow, maxDrop - nLow);
@@ -293,7 +293,7 @@ if (typeof module !== "undefined" && module.exports) {
 }
 
 if (typeof document !== "undefined") {
-  /* ---------- data ---------- */
+  /* ── Data ── */
   const DATA = JSON.parse(document.getElementById("grade-data").textContent);
   const DAY = 86400000;
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -347,9 +347,11 @@ if (typeof document !== "undefined") {
     }
   };
 
-  /* ---------- what-if scores (persisted locally in this browser) ---------- */
+  /* ── What-if scores ── */
   const STORE = "canvas-tracker:whatif:v2";
-  const validKeys = new Set(DATA.courses.flatMap(c => c.assignments.map(a => key(c, a))));
+  const maxByKey = new Map(
+    DATA.courses.flatMap(c => c.assignments.map(a => [key(c, a), Number(a.points_possible)]))
+  );
   const whatIf = new Map();
   let storageOk = true;
   try {
@@ -359,7 +361,15 @@ if (typeof document !== "undefined") {
       if (Array.isArray(saved)) {
         let pruned = false;
         for (const [k, v] of saved) {
-          if (validKeys.has(k) && typeof v === "number" && Number.isFinite(v) && v >= 0) {
+          const maxPts = maxByKey.get(k);
+          if (
+            maxPts !== undefined &&
+            Number.isFinite(maxPts) &&
+            typeof v === "number" &&
+            Number.isFinite(v) &&
+            v >= 0 &&
+            v <= maxPts
+          ) {
             whatIf.set(k, v);
           } else {
             pruned = true;
@@ -399,7 +409,7 @@ if (typeof document !== "undefined") {
     return units ? { gpa: points / units, units } : null;
   };
 
-  /* ---------- state ---------- */
+  /* ── State ── */
   const termMap = new Map();
   for (const c of DATA.courses) {
     const start = c.term_start || "";
@@ -417,7 +427,7 @@ if (typeof document !== "undefined") {
   const inTerm = () => DATA.courses.filter(c => state.term === "ALL" || c.term === state.term);
   const visible = () => inTerm().filter(c => state.showHidden || !c.hidden);
 
-  /* ---------- building the page ---------- */
+  /* ── DOM builders ── */
   const LO = 70;
   const pos = p => Math.max(0, Math.min(1, (p - LO) / (100 - LO))) * 100;
 
@@ -542,20 +552,39 @@ if (typeof document !== "undefined") {
         due.textContent = a.due_at ? `due ${fmtDate(a.due_at)}` : "no due date";
         const input = document.createElement("input");
         input.className = "wi num";
-        input.type = "number"; input.min = "0"; input.step = "any"; input.inputMode = "decimal";
+        input.type = "number";
+        input.min = "0";
+        input.max = String(a.points_possible);
+        input.step = "any";
+        input.inputMode = "decimal";
         input.placeholder = "what if";
         input.id = `wi-${c.id}-${a.id}`;
         input.setAttribute("aria-label", `What-if score for ${a.name}, out of ${a.points_possible}`);
         input.value = whatIf.has(k) ? whatIf.get(k) : "";
         const mark = on => { row.classList.toggle("sim", on); input.classList.toggle("on", on); };
         mark(whatIf.has(k));
+        input.addEventListener("keydown", e => {
+          if (["-", "+", "e", "E"].includes(e.key)) e.preventDefault();
+          if (e.key === "Enter") input.blur();
+        });
         input.addEventListener("input", () => {
           const t = input.value.trim();
-          const n = Number(t);
-          if (t === "" || !Number.isFinite(n) || n < 0) whatIf.delete(k); else whatIf.set(k, n);
+          if (t === "") {
+            whatIf.delete(k);
+          } else {
+            const n = Number(t);
+            if (!Number.isFinite(n)) {
+              whatIf.delete(k);
+            } else {
+              whatIf.set(k, Math.min(a.points_possible, Math.max(0, n)));
+            }
+          }
           mark(whatIf.has(k));
           persist();
           update();
+        });
+        input.addEventListener("blur", () => {
+          input.value = whatIf.has(k) ? String(whatIf.get(k)) : "";
         });
         row.append(nm, score, due, input);
         grp.append(row);
@@ -653,7 +682,7 @@ if (typeof document !== "undefined") {
     update();
   }
 
-  /* ---------- live updates (no DOM rebuild so typing preserves focus) ---------- */
+  /* ── Live updates ── */
   function update() {
     const vis = visible();
     let simCount = 0;
@@ -760,7 +789,7 @@ if (typeof document !== "undefined") {
     build();
   }
 
-  /* ---------- controls ---------- */
+  /* ── Controls ── */
   const termSel = $("#term");
   if (terms.length > 1) {
     for (const t of terms) termSel.append(new Option(t.name, t.name));
@@ -798,7 +827,7 @@ if (typeof document !== "undefined") {
     for (const d of all) d.open = open;
   });
 
-  /* ---------- footer and token notice ---------- */
+  /* ── Footer & token notice ── */
   $("#synced").textContent = `Last synced ${fmtDate(DATA.generated_at)}.`;
   if (DATA.token_expires) {
     const end = new Date(`${DATA.token_expires}T23:59:59`);

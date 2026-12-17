@@ -170,6 +170,40 @@ class TestPythonGradePipeline(unittest.TestCase):
             self.assertEqual(m_open.call_count, 2)
             m_sleep.assert_called_once()
 
+    def test_extract_skips_bool_and_nonfinite_scores(self) -> None:
+        raw_groups = [
+            {
+                "id": 10,
+                "name": "Quizzes",
+                "group_weight": 100,
+                "assignments": [
+                    {"id": 1, "name": "Bad Possible", "points_possible": True, "published": True},
+                    {"id": 2, "name": "Inf Possible", "points_possible": float("inf"), "published": True},
+                    {"id": 3, "name": "NaN Score", "points_possible": 10, "published": True},
+                    {"id": 4, "name": "Bool Score", "points_possible": 10, "published": True},
+                ],
+            }
+        ]
+        submissions = [
+            {"assignment_id": 3, "score": float("nan")},
+            {"assignment_id": 4, "score": True},
+        ]
+        _, records = build_grades.extract_group_and_assignments(raw_groups, submissions)
+        self.assertEqual([r["id"] for r in records], ["3", "4"])
+        self.assertIsNone(records[0]["score"])
+        self.assertIsNone(records[1]["score"])
+
+    def test_ensure_course_entries_respects_non_academic_default(self) -> None:
+        weights = {
+            "scale": build_grades.DEFAULT_SCALE,
+            "courses": {
+                "101": {"name": "NSTP 1", "category": "non_academic", "hidden": True, "units": 0}
+            },
+        }
+        changed, _ = build_grades.ensure_course_entries(weights, [{"id": 101, "name": "NSTP 1"}])
+        self.assertTrue(changed)
+        self.assertFalse(weights["courses"]["101"]["include_in_gpa"])
+
     def test_build_html_escapes_script_breakout(self) -> None:
         html = build_grades.build_html(
             {
@@ -219,7 +253,7 @@ const res = engine.compute(course, a => a.score);
 assert.ok(Math.abs(res.percent - {py_pct}) < 1e-9);
 assert.ok(res.dropped.has("l2") && !res.dropped.has("l1"));
 
-// Single remaining item is never dropped
+// ── Keep last item in group ──
 const single = {{
   weighted_groups: false,
   groups: [{{ id: "g1", weight: 100, drop_lowest: 1, drop_highest: 0, never_drop: [] }}],
@@ -227,12 +261,12 @@ const single = {{
 }};
 assert.equal(engine.compute(single, a => a.score).percent, 85);
 
-// Target grade binary search solver
+// ── Target grade solver ──
 const needBMinus = engine.needed(course, 80, a => a.score);
 assert.equal(needBMinus.reachable, true);
 assert.ok(Math.abs(needBMinus.pct - (260 / 3)) < 0.01);
 
-// Extra credit > 100%
+// ── Extra credit > 100% ──
 const ec = {{
   weighted_groups: false,
   groups: [{{ id: "g1", weight: 0, drop_lowest: 0, drop_highest: 0, never_drop: [] }}],

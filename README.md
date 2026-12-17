@@ -4,7 +4,7 @@ I wanted one fast, private page where I could see all my Canvas grades, upcoming
 
 This is a zero-dependency Python 3.13+ script that pulls your active courses, assignment groups, drop rules, and submissions from the Canvas REST API, applies your grading scale and custom weight overrides from `weights.json`, and compiles everything into a single static dashboard (`docs/index.html`) with live client-side **What-If** simulation.
 
-<img width="2514" height="1312" alt="image" src="https://github.com/user-attachments/assets/ba14c581-f079-48dc-9e09-11cd0e423c4b" />
+<img src="assets/figure1.png" alt="Canvas Grade Tracker" width="1274" height="1092" />
 
 ## Features
 
