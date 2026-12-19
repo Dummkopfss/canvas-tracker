@@ -1,6 +1,7 @@
 .env
 weights.json
 docs/
+preview_figure1.html
 __pycache__/
 *.pyc
 .DS_Store
