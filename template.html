@@ -110,7 +110,9 @@
   .a-name a { color: inherit; text-decoration: underline; text-decoration-color: var(--line2); text-underline-offset: 3px; }
   .a-name a:hover { text-decoration-color: var(--teal); }
   .asg.is-dropped .a-name > a, .asg.is-dropped .a-name > span:first-child { text-decoration: line-through; text-decoration-color: var(--muted); opacity: .6; }
-  .drop-tag { margin-left: .5rem; color: var(--muted); font-size: .78rem; font-style: italic; }
+  .drop-tag, .status-tag { margin-left: .5rem; color: var(--muted); font-size: .78rem; font-style: italic; }
+  .status-tag.miss { color: var(--red); }
+  .status-tag.late { color: var(--orange); }
   .score { color: var(--soft); font-size: .84rem; text-align: right; }
   .score.none { color: var(--muted); }
   .due-at { color: var(--muted); font-size: .8rem; }
@@ -120,6 +122,7 @@
   .wi.on { border-color: var(--orange); color: var(--orange); }
   .reach { margin: .9rem 0 0; color: var(--soft); font-size: .88rem; max-width: 62ch; }
   .reach strong { color: var(--text); font-weight: 600; }
+  .drift { margin: .45rem 0 0; color: var(--orange); font-size: .82rem; }
 
   /* Side rail and footer */
   .rail h2 { font-size: 1.25rem; }
@@ -129,7 +132,11 @@
   .due li.soon { border-left-color: var(--orange); }
   .rel { color: var(--text); font-size: .86rem; }
   .due li.soon .rel { color: var(--orange); }
+  .due li.overdue { border-left-color: var(--red); }
+  .due li.overdue .rel { color: var(--red); }
   .what { color: var(--soft); }
+  a.what { text-decoration: underline; text-decoration-color: var(--line2); text-underline-offset: 3px; }
+  a.what:hover { text-decoration-color: var(--teal); color: var(--text); }
   .where { color: var(--muted); font-size: .8rem; }
   .empty { margin: 0; color: var(--muted); font-size: .9rem; }
   footer { padding: 1.2rem 0 2.5rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .8rem; }
@@ -230,6 +237,7 @@ function buildGradeEngine(rawScale) {
       byGroup.get(gid).push({ a, s });
     }
     const groupPct = new Map();
+    const groupPts = new Map();
     const dropped = new Set();
     const parts = [];
     for (const [gid, items] of byGroup) {
@@ -238,11 +246,20 @@ function buildGradeEngine(rawScale) {
         ? rawGroup.never_drop
         : new Set((rawGroup.never_drop || []).map(String));
       const ratio = i => (i.a.points_possible > 0 ? i.s / i.a.points_possible : 0);
-      const droppable = items.filter(i => !neverDrop.has(String(i.a.id))).sort((x, y) => ratio(x) - ratio(y));
+      const droppable = items
+        .filter(i => !neverDrop.has(String(i.a.id)))
+        .sort((x, y) => {
+          const d = ratio(x) - ratio(y) || y.a.points_possible - x.a.points_possible;
+          if (d) return d;
+          const ax = String(x.a.id), ay = String(y.a.id);
+          return ax < ay ? -1 : ax > ay ? 1 : 0;
+        });
       // Keep at least one item in the group.
       const maxDrop = Math.max(0, items.length - 1);
-      const nLow = Math.min(rawGroup.drop_lowest || 0, droppable.length, maxDrop);
-      const nHigh = Math.min(rawGroup.drop_highest || 0, droppable.length - nLow, maxDrop - nLow);
+      const dropLow = Math.max(0, Math.floor(Number(rawGroup.drop_lowest) || 0));
+      const dropHigh = Math.max(0, Math.floor(Number(rawGroup.drop_highest) || 0));
+      const nLow = Math.min(dropLow, droppable.length, maxDrop);
+      const nHigh = Math.min(dropHigh, droppable.length - nLow, maxDrop - nLow);
       const out = new Set([
         ...droppable.slice(0, nLow),
         ...(nHigh > 0 ? droppable.slice(droppable.length - nHigh) : []),
@@ -253,9 +270,10 @@ function buildGradeEngine(rawScale) {
       if (possible <= 0) continue;
       const earned = kept.reduce((t, i) => t + i.s, 0);
       groupPct.set(gid, (earned / possible) * 100);
+      groupPts.set(gid, { earned, possible });
       parts.push({ pct: (earned / possible) * 100, w: Number(rawGroup.weight) || 0, earned, possible });
     }
-    if (!parts.length) return { percent: null, grade: null, groupPct, dropped };
+    if (!parts.length) return { percent: null, grade: null, groupPct, groupPts, dropped };
     let percent = null;
     if (course.weighted_groups) {
       const weighted = parts.filter(p => p.w > 0);
@@ -265,24 +283,77 @@ function buildGradeEngine(rawScale) {
       const possible = parts.reduce((t, p) => t + p.possible, 0);
       if (possible) percent = (parts.reduce((t, p) => t + p.earned, 0) / possible) * 100;
     }
-    return { percent, grade: percent === null ? null : gradeFor(percent), groupPct, dropped };
+    return { percent, grade: percent === null ? null : gradeFor(percent), groupPct, groupPts, dropped };
   }
 
   function needed(course, targetMin, effectiveFn) {
-    const open = (course.assignments || []).filter(a => effectiveFn(a) === null);
+    const groupMap = course.groupMap || new Map((course.groups || []).map(g => [String(g.id), g]));
+    const isUnscored = s => s === null || s === undefined || !Number.isFinite(s);
+    const open = (course.assignments || []).filter(a => {
+      if (!isUnscored(effectiveFn(a))) return false;
+      if (!course.weighted_groups) return true;
+      const g = groupMap.get(String(a.group_id));
+      return g && Number(g.weight) > 0;
+    });
     if (!open.length) return null;
+    const openSet = new Set(open);
     const at = pct => compute(course, a => {
       const e = effectiveFn(a);
-      return e === null ? (a.points_possible * pct) / 100 : e;
+      return openSet.has(a) ? (a.points_possible * pct) / 100 : (isUnscored(e) ? null : e);
     }).percent ?? -1;
-    const ceiling = at(100);
-    if (ceiling < targetMin) return { count: open.length, reachable: false, ceiling };
-    let lo = 0, hi = 100;
-    for (let i = 0; i < 40; i++) {
-      const mid = (lo + hi) / 2;
-      if (at(mid) >= targetMin) hi = mid; else lo = mid;
+
+    if (at(0) >= targetMin) return { count: open.length, reachable: true, pct: 0 };
+
+    const hasDropHigh = [...new Set(open.map(a => String(a.group_id)))].some(gid => {
+      const g = groupMap.get(gid);
+      return g && Math.max(0, Math.floor(Number(g.drop_highest) || 0)) > 0;
+    });
+
+    if (!hasDropHigh) {
+      const ceiling = at(100);
+      if (ceiling < targetMin) return { count: open.length, reachable: false, ceiling };
+      let lo = 0, hi = 100;
+      for (let i = 0; i < 48; i++) {
+        const mid = (lo + hi) / 2;
+        if (at(mid) >= targetMin) hi = mid; else lo = mid;
+      }
+      return { count: open.length, reachable: true, pct: hi };
     }
-    return { count: open.length, reachable: true, pct: hi };
+
+    // drop_highest with unequal points can be non-monotonic across graded-item ratios.
+    const eps = 1e-6;
+    const bps = new Set([100]);
+    for (const a of course.assignments || []) {
+      const e = effectiveFn(a);
+      if (!isUnscored(e) && a.points_possible > 0) {
+        const r = (e / a.points_possible) * 100;
+        if (r > 0 && r < 100) bps.add(r);
+      }
+    }
+    const stops = [...bps].sort((x, y) => x - y);
+    let prev = 0;
+    let peak = at(0);
+    for (const curr of stops) {
+      if (at(prev) >= targetMin) return { count: open.length, reachable: true, pct: prev };
+      const hiPt = curr === 100 ? 100 : curr - eps;
+      if (hiPt > prev) {
+        const hiVal = at(hiPt);
+        if (hiVal > peak) peak = hiVal;
+        if (hiVal >= targetMin) {
+          let lo = prev, hi = hiPt;
+          for (let i = 0; i < 48; i++) {
+            const mid = (lo + hi) / 2;
+            if (at(mid) >= targetMin) hi = mid; else lo = mid;
+          }
+          return { count: open.length, reachable: true, pct: hi };
+        }
+      }
+      const cVal = at(curr);
+      if (cVal > peak) peak = cVal;
+      if (cVal >= targetMin) return { count: open.length, reachable: true, pct: curr };
+      prev = curr;
+    }
+    return { count: open.length, reachable: false, ceiling: peak };
   }
 
   return { scale, gradeFor, nextTier, tierOf, compute, needed };
@@ -318,6 +389,7 @@ if (typeof document !== "undefined") {
   }
   const key = (c, a) => `${c.id}:${a.id}`;
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const fmtPts = n => String(Number(n.toFixed(2)));
   const sameYear = t => new Date(t).getFullYear() === new Date().getFullYear();
   const fmtDate = iso => {
     const t = Date.parse(iso);
@@ -328,15 +400,21 @@ if (typeof document !== "undefined") {
   };
   const fmtDay = t => new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(t);
   const rel = t => {
-    const diffMs = Math.max(0, t - Date.now());
+    const rawDiff = t - Date.now();
+    const overdue = rawDiff < 0;
+    const diffMs = Math.abs(rawDiff);
     const mins = Math.floor(diffMs / 60000);
-    if (mins < 60) return `in ${Math.max(mins, 1)} min`;
+    if (mins < 60) {
+      const m = Math.max(mins, 1);
+      return overdue ? `${m} min overdue` : `in ${m} min`;
+    }
     const hours = Math.floor(mins / 60);
-    if (hours < 24) return `in ${hours} h`;
+    if (hours < 24) return overdue ? `${hours} h overdue` : `in ${hours} h`;
     const days = Math.floor(hours / 24);
     const remHours = hours % 24;
-    if (days === 1 && remHours === 0) return "tomorrow";
-    return remHours > 0 ? `in ${days} d ${remHours} h` : `in ${days} days`;
+    if (!overdue && days === 1 && remHours === 0) return "tomorrow";
+    const span = remHours > 0 ? `${days} d ${remHours} h` : plural(days, "day");
+    return overdue ? `${span} overdue` : `in ${span}`;
   };
   const safeUrl = raw => {
     try {
@@ -350,7 +428,7 @@ if (typeof document !== "undefined") {
   /* ── What-if scores ── */
   const STORE = "canvas-tracker:whatif:v2";
   const maxByKey = new Map(
-    DATA.courses.flatMap(c => c.assignments.map(a => [key(c, a), Number(a.points_possible)]))
+    DATA.courses.flatMap(c => (c.assignments || []).map(a => [key(c, a), Number(a.points_possible)]))
   );
   const whatIf = new Map();
   let storageOk = true;
@@ -360,7 +438,12 @@ if (typeof document !== "undefined") {
       const saved = JSON.parse(raw);
       if (Array.isArray(saved)) {
         let pruned = false;
-        for (const [k, v] of saved) {
+        for (const entry of saved) {
+          if (!Array.isArray(entry) || entry.length !== 2) {
+            pruned = true;
+            continue;
+          }
+          const [k, v] = entry;
           const maxPts = maxByKey.get(k);
           if (
             maxPts !== undefined &&
@@ -379,6 +462,8 @@ if (typeof document !== "undefined") {
           if (whatIf.size === 0) localStorage.removeItem(STORE);
           else localStorage.setItem(STORE, JSON.stringify([...whatIf]));
         }
+      } else {
+        localStorage.removeItem(STORE);
       }
     }
   } catch (err) {
@@ -410,15 +495,27 @@ if (typeof document !== "undefined") {
   };
 
   /* ── State ── */
+  const parseTs = iso => {
+    const t = Date.parse(iso || "");
+    return Number.isFinite(t) ? t : null;
+  };
   const termMap = new Map();
   for (const c of DATA.courses) {
-    const start = c.term_start || "";
-    if (!termMap.has(c.term) || (start && (!termMap.get(c.term) || start < termMap.get(c.term)))) {
+    const start = parseTs(c.term_start);
+    const cur = termMap.get(c.term);
+    if (!termMap.has(c.term) || (start !== null && (cur === null || start < cur))) {
       termMap.set(c.term, start);
     }
   }
   const terms = [...termMap].map(([name, start]) => ({ name, start }))
-    .sort((a, b) => b.start.localeCompare(a.start) || a.name.localeCompare(b.name, undefined, { numeric: true }));
+    .sort((a, b) => {
+      if (a.start !== b.start) {
+        if (a.start === null) return 1;
+        if (b.start === null) return -1;
+        return b.start - a.start;
+      }
+      return a.name.localeCompare(b.name, undefined, { numeric: true });
+    });
   const activeTerms = terms.filter(t => DATA.courses.some(c => c.term === t.name && !c.hidden));
   const defaultTerm = activeTerms[0]?.name || terms[0]?.name || "ALL";
   const state = { term: defaultTerm, sort: "code", showHidden: false, open: new Set() };
@@ -428,7 +525,8 @@ if (typeof document !== "undefined") {
   const visible = () => inTerm().filter(c => state.showHidden || !c.hidden);
 
   /* ── DOM builders ── */
-  const LO = 70;
+  const minNonZero = Math.min(...engine.scale.map(s => s.minimum).filter(m => m > 0));
+  const LO = Number.isFinite(minNonZero) ? Math.min(70, Math.max(0, minNonZero)) : 70;
   const pos = p => Math.max(0, Math.min(1, (p - LO) / (100 - LO))) * 100;
 
   function buildTrack(c) {
@@ -512,7 +610,9 @@ if (typeof document !== "undefined") {
     r.rows = new Map();
     const gids = [...new Set([...c.groups.map(g => g.id), ...c.assignments.map(a => a.group_id)])];
     for (const gid of gids) {
-      const items = c.assignments.filter(a => a.group_id === gid);
+      const items = c.assignments
+        .filter(a => a.group_id === gid)
+        .sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? ""), undefined, { numeric: true }) || String(a.id ?? "").localeCompare(String(b.id ?? ""), undefined, { numeric: true }));
       if (!items.length) continue;
       const g = c.groupMap.get(gid) || { name: "Other", weight: 0, drop_lowest: 0, drop_highest: 0 };
       const grp = document.createElement("section");
@@ -543,6 +643,20 @@ if (typeof document !== "undefined") {
         if (href) { label.href = href; label.rel = "noopener noreferrer"; label.target = "_blank"; }
         const tag = document.createElement("span"); tag.className = "drop-tag"; tag.textContent = "dropped"; tag.hidden = true;
         nm.append(label, tag);
+        const dueTs = a.due_at ? Date.parse(a.due_at) : NaN;
+        if (a.missing) {
+          const st = document.createElement("span"); st.className = "status-tag miss"; st.textContent = "missing";
+          nm.append(st);
+        } else if (a.score === null && !a.submitted && Number.isFinite(dueTs) && dueTs < Date.now()) {
+          const st = document.createElement("span"); st.className = "status-tag miss"; st.textContent = "overdue";
+          nm.append(st);
+        } else if (a.late) {
+          const st = document.createElement("span"); st.className = "status-tag late"; st.textContent = "late";
+          nm.append(st);
+        } else if (a.score === null && a.submitted) {
+          const st = document.createElement("span"); st.className = "status-tag"; st.textContent = "submitted";
+          nm.append(st);
+        }
         const score = document.createElement("span");
         score.className = a.score === null ? "score num none" : "score num";
         score.textContent = a.score === null ? `– / ${a.points_possible}` : `${a.score} / ${a.points_possible}`;
@@ -566,7 +680,17 @@ if (typeof document !== "undefined") {
         input.addEventListener("keydown", e => {
           if (["-", "+", "e", "E"].includes(e.key)) e.preventDefault();
           if (e.key === "Enter") input.blur();
+          if (e.key === "Escape") {
+            if (input.value !== "" || whatIf.has(k)) {
+              input.value = "";
+              input.dispatchEvent(new Event("input"));
+            }
+            input.blur();
+          }
         });
+        input.addEventListener("wheel", () => {
+          if (document.activeElement === input) input.blur();
+        }, { passive: true });
         input.addEventListener("input", () => {
           const t = input.value.trim();
           if (t === "") {
@@ -593,7 +717,8 @@ if (typeof document !== "undefined") {
       body.append(grp);
     }
     r.reach = document.createElement("p"); r.reach.className = "reach";
-    body.append(r.reach);
+    r.drift = document.createElement("p"); r.drift.className = "drift"; r.drift.hidden = true;
+    body.append(r.reach, r.drift);
     d.append(body);
     r.el = d;
     refs.set(c.id, r);
@@ -611,10 +736,15 @@ if (typeof document !== "undefined") {
     };
     const m = new Map(vis.map(c => [c.id, meta(c)]));
     const arr = [...vis];
+    const byCode = (a, b) => (a.code || a.title).localeCompare(b.code || b.title, undefined, { numeric: true });
     if (state.sort === "grade") {
-      arr.sort((a, b) => (m.get(b.id).pct ?? -1) - (m.get(a.id).pct ?? -1));
+      arr.sort((a, b) => ((m.get(b.id).pct ?? -1) - (m.get(a.id).pct ?? -1)) || byCode(a, b));
     } else if (state.sort === "cutoff") {
-      arr.sort((a, b) => m.get(a.id).gap - m.get(b.id).gap);
+      arr.sort((a, b) => {
+        const ga = m.get(a.id).gap, gb = m.get(b.id).gap;
+        if (ga !== gb) return ga < gb ? -1 : 1;
+        return byCode(a, b);
+      });
     } else {
       arr.sort((a, b) => {
         const aKey = a.code || a.title;
@@ -630,30 +760,43 @@ if (typeof document !== "undefined") {
     list.replaceChildren();
     const now = Date.now();
     const open = [];
+    const overdue = [];
     for (const c of vis) {
-      for (const a of c.assignments) {
+      for (const a of c.assignments || []) {
         if (!a.due_at || a.score !== null || a.submitted) continue;
         const t = Date.parse(a.due_at);
-        if (Number.isFinite(t) && t >= now) open.push({ c, a, t });
+        if (!Number.isFinite(t)) continue;
+        if (t >= now) open.push({ c, a, t, isOverdue: false });
+        else if (a.missing || t >= now - 14 * DAY) overdue.push({ c, a, t, isOverdue: true });
       }
     }
     open.sort((x, y) => x.t - y.t);
+    overdue.sort((x, y) => x.t - y.t);
     const soon = open.filter(x => x.t <= now + 14 * DAY);
-    $("#due-sub").textContent = soon.length
-      ? `${plural(soon.length, "item")} in the next 14 days, not yet graded or submitted.`
+    const items = [...overdue, ...soon];
+    const parts = [];
+    if (overdue.length) parts.push(`${overdue.length} overdue`);
+    if (soon.length) parts.push(`${plural(soon.length, "item")} in the next 14 days`);
+    $("#due-sub").textContent = parts.length
+      ? `${parts.join(" · ")}, not yet graded or submitted.`
       : "";
-    for (const x of soon) {
+    for (const x of items) {
       const li = document.createElement("li");
-      if (x.t - now < 2 * DAY) li.className = "soon";
+      if (x.isOverdue) li.className = "overdue";
+      else if (x.t - now < 2 * DAY) li.className = "soon";
       const r1 = document.createElement("span"); r1.className = "rel num"; r1.textContent = rel(x.t);
-      const r2 = document.createElement("span"); r2.className = "what"; r2.textContent = x.a.name;
+      const href = x.a.html_url ? safeUrl(x.a.html_url) : null;
+      const r2 = document.createElement(href ? "a" : "span");
+      r2.className = "what";
+      r2.textContent = x.a.name;
+      if (href) { r2.href = href; r2.rel = "noopener noreferrer"; r2.target = "_blank"; }
       const r3 = document.createElement("span"); r3.className = "where"; r3.textContent = `${x.c.code || x.c.title} · ${fmtDay(x.t)}`;
       li.append(r1, r2, r3);
       list.append(li);
     }
     const empty = $("#due-empty");
-    empty.hidden = soon.length > 0;
-    if (!soon.length) {
+    empty.hidden = items.length > 0;
+    if (!items.length) {
       const nxt = open[0];
       empty.textContent = nxt
         ? `Nothing due in the next 14 days. Next is ${nxt.a.name} (${nxt.c.code || nxt.c.title}), ${rel(nxt.t)}.`
@@ -666,7 +809,14 @@ if (typeof document !== "undefined") {
     const vis = visible();
     const list = $("#list");
     list.replaceChildren();
-    for (const c of sortedCourses(vis)) list.append(buildCourse(c));
+    if (!vis.length) {
+      const empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "No courses found for this term.";
+      list.append(empty);
+    } else {
+      for (const c of sortedCourses(vis)) list.append(buildCourse(c));
+    }
 
     const hiddenCount = inTerm().filter(c => c.hidden).length;
     const hb = $("#hidden-toggle");
@@ -686,17 +836,22 @@ if (typeof document !== "undefined") {
   function update() {
     const vis = visible();
     let simCount = 0;
+    let gpaSimCount = 0;
     for (const c of vis) {
       const r = refs.get(c.id);
       if (!r) continue;
       const res = compute(c, a => effective(c, a));
       const mine = c.assignments.filter(a => whatIf.has(key(c, a))).length;
       simCount += mine;
+      if (c.include_in_gpa && c.units > 0) gpaSimCount += mine;
       r.el.classList.toggle("sim", mine > 0);
 
       for (const [gid, node] of r.groups) {
         const p = res.groupPct.get(gid);
-        node.textContent = p === undefined ? "–" : `${p.toFixed(1)}%`;
+        const pts = res.groupPts.get(gid);
+        node.textContent = p === undefined || !pts
+          ? "–"
+          : `${fmtPts(pts.earned)}/${fmtPts(pts.possible)} · ${p.toFixed(1)}%`;
       }
       for (const [aid, ref] of r.rows) {
         const isDropped = res.dropped.has(aid);
@@ -717,7 +872,9 @@ if (typeof document !== "undefined") {
         t.band.style.width = "0";
         t.fill.style.width = `${p}%`;
         t.dot.style.left = `${p}%`;
+        t.root.title = `${Math.round(p)}% complete`;
         r.reach.textContent = total > done ? `${plural(total - done, "item")} remaining.` : "All items completed.";
+        r.drift.hidden = true;
       } else if (res.percent !== null) {
         const nxt = nextTier(res.percent);
         r.el.dataset.tier = tierOf(res.grade.letter);
@@ -738,16 +895,39 @@ if (typeof document !== "undefined") {
         } else {
           const n = engine.needed(c, nxt.minimum, a => effective(c, a));
           if (!n) {
+            const hasUnscoredZeroW = c.weighted_groups && (c.assignments || []).some(a => {
+              if (effective(c, a) !== null) return false;
+              const g = c.groupMap.get(String(a.group_id));
+              return !g || !(Number(g.weight) > 0);
+            });
             line = mine > 0
-              ? `All remaining items have a what-if score (${nxt.letter} is at ${nxt.minimum}%). Change a what-if to see how the grade moves.`
-              : `Every item has a score, so ${nxt.letter} (${nxt.minimum}%) is out of reach.`;
+              ? `All remaining ${c.weighted_groups ? "weighted items" : "items"} have a what-if score (${nxt.letter} is at ${nxt.minimum}%). Change a what-if to see how the grade moves.`
+              : hasUnscoredZeroW
+                ? `No open weighted items remain, so ${nxt.letter} (${nxt.minimum}%) is out of reach.`
+                : `Every item has a score, so ${nxt.letter} (${nxt.minimum}%) is out of reach.`;
           } else if (!n.reachable) {
             line = `${nxt.letter} (${nxt.minimum}%) is out of reach. Full marks on the ${plural(n.count, "ungraded item")} gets you ${n.ceiling.toFixed(1)}%.`;
           } else {
-            line = `To reach ${nxt.letter} (${nxt.minimum}%), average at least ${(Math.ceil(n.pct * 10) / 10).toFixed(1)}% across the ${plural(n.count, "ungraded item")}.`;
+            const rawReq = Math.max(0, Math.ceil(n.pct * 10 - 1e-7) / 10);
+            const atRounded = engine.compute(c, a => {
+              const e = effective(c, a);
+              if (e !== null) return e;
+              if (c.weighted_groups) {
+                const g = c.groupMap.get(String(a.group_id));
+                if (!g || !(Number(g.weight) > 0)) return null;
+              }
+              return (a.points_possible * rawReq) / 100;
+            }).percent;
+            const reqText = (atRounded ?? -1) >= nxt.minimum - 1e-9 ? rawReq.toFixed(1) : n.pct.toFixed(2);
+            line = `To reach ${nxt.letter} (${nxt.minimum}%), average at least ${reqText}% across the ${plural(n.count, "ungraded item")}.`;
           }
         }
         r.reach.textContent = line;
+        const hasDrift = mine === 0 && Number.isFinite(c.canvas_score) && Math.abs(res.percent - c.canvas_score) > 0.15;
+        r.drift.hidden = !hasDrift;
+        if (hasDrift) {
+          r.drift.textContent = `Canvas reports ${c.canvas_score.toFixed(1)}% (differs by ${res.percent - c.canvas_score >= 0 ? "+" : "−"}${Math.abs(res.percent - c.canvas_score).toFixed(1)}%).`;
+        }
       } else {
         r.el.dataset.tier = "";
         r.letter.textContent = "–";
@@ -757,7 +937,9 @@ if (typeof document !== "undefined") {
         t.band.style.width = "0";
         t.fill.style.width = "0";
         t.dot.style.left = "0";
+        t.root.title = "";
         r.reach.textContent = "Nothing graded yet.";
+        r.drift.hidden = true;
       }
     }
 
@@ -766,14 +948,22 @@ if (typeof document !== "undefined") {
     const base = gpaOf(vis, c => a => a.score);
     const val = $("#gpa");
     val.textContent = now ? now.gpa.toFixed(3) : "–";
-    val.classList.toggle("sim", simCount > 0);
-    $("#gpa-meta").textContent = `${DATA.scale_label || "GPA"} · ${now ? plural(now.units, "unit") : "no units"} · ${plural(vis.length, "course")}`;
+    val.classList.toggle("sim", gpaSimCount > 0);
+    $("#gpa-meta").textContent = `${DATA.scale_label || "GPA"} · ${now ? `${fmtPts(now.units)} graded ${now.units === 1 ? "unit" : "units"}` : "no graded units"} · ${plural(vis.length, "course")}`;
     const sim = $("#gpa-sim");
-    if (simCount > 0 && now && base) {
-      const diff = now.gpa - base.gpa;
+    if (simCount > 0) {
       sim.hidden = false;
       sim.replaceChildren();
-      sim.append(`With ${plural(simCount, "what-if")}. Without them ${base.gpa.toFixed(3)} (${diff >= 0 ? "+" : "−"}${Math.abs(diff).toFixed(3)}). `);
+      const pfSim = simCount - gpaSimCount;
+      const pfNote = pfSim > 0 ? ` and ${pfSim} on pass/fail` : "";
+      if (gpaSimCount > 0 && now && base) {
+        const diff = now.gpa - base.gpa;
+        sim.append(`With ${plural(gpaSimCount, "what-if")}${pfNote}. Without them ${base.gpa.toFixed(3)} (${diff >= 0 ? "+" : "−"}${Math.abs(diff).toFixed(3)}). `);
+      } else if (gpaSimCount > 0 && now) {
+        sim.append(`With ${plural(gpaSimCount, "what-if")}${pfNote}. No baseline ${DATA.scale_label || "GPA"} yet. `);
+      } else {
+        sim.append(`With ${plural(simCount, "what-if")} on pass/fail. `);
+      }
       const clear = document.createElement("button");
       clear.type = "button"; clear.className = "link"; clear.textContent = "Clear all";
       clear.addEventListener("click", clearAll);

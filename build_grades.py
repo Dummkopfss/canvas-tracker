@@ -32,7 +32,14 @@ def load_env(env_path: Path = PROJECT_ROOT / ".env") -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
-        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[7:].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
 
 
 def write_text_atomically(path: Path, text: str) -> None:
@@ -72,7 +79,7 @@ def _pace_rate_limit(headers: http.client.HTTPMessage) -> None:
         time.sleep(1.5)
 
 
-def _is_throttled_403(headers: http.client.HTTPMessage, detail: str) -> bool:
+def _is_throttled_403(headers: http.client.HTTPMessage | dict, detail: str) -> bool:
     remaining_raw = headers.get("X-Rate-Limit-Remaining")
     if remaining_raw is not None:
         try:
@@ -83,8 +90,106 @@ def _is_throttled_403(headers: http.client.HTTPMessage, detail: str) -> bool:
     return "rate limit exceeded" in detail.lower()
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp,
+        code: int,
+        msg: str,
+        headers,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        target = urllib.parse.urlsplit(newurl)
+        origin = urllib.parse.urlsplit(req.full_url)
+        if target.scheme.lower() != "https" or not target.netloc:
+            raise urllib.error.HTTPError(
+                req.full_url, code, "Refusing non-HTTPS redirect", headers, fp
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and target.netloc.lower() != origin.netloc.lower():
+            for hdr in list(new_req.headers):
+                if hdr.lower() == "authorization":
+                    del new_req.headers[hdr]
+            for hdr in list(new_req.unredirected_hdrs):
+                if hdr.lower() == "authorization":
+                    del new_req.unredirected_hdrs[hdr]
+        return new_req
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
+
+
+def _parse_next_link(link_header: str | None) -> str | None:
+    if not link_header:
+        return None
+    i = 0
+    n = len(link_header)
+    while i < n:
+        while i < n and link_header[i] in " \t,":
+            i += 1
+        if i >= n or link_header[i] != "<":
+            break
+        end_url = link_header.find(">", i + 1)
+        if end_url == -1:
+            break
+        candidate_url = link_header[i + 1 : end_url]
+        i = end_url + 1
+        in_quotes = False
+        escaped = False
+        seg_start = i
+        while i < n:
+            ch = link_header[i]
+            if in_quotes:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_quotes = False
+            else:
+                if ch == '"':
+                    in_quotes = True
+                elif ch == ",":
+                    break
+            i += 1
+        params_str = link_header[seg_start:i]
+        # Split params_str on ';' outside quotes.
+        params: list[str] = []
+        p_start = 0
+        p_in_quotes = False
+        p_escaped = False
+        for j, ch in enumerate(params_str):
+            if p_in_quotes:
+                if p_escaped:
+                    p_escaped = False
+                elif ch == "\\":
+                    p_escaped = True
+                elif ch == '"':
+                    p_in_quotes = False
+            else:
+                if ch == '"':
+                    p_in_quotes = True
+                elif ch == ";":
+                    params.append(params_str[p_start:j])
+                    p_start = j + 1
+        params.append(params_str[p_start:])
+        for param in params:
+            match = re.match(r'^\s*rel\s*=\s*(?:"([^"]*)"|([^\s;,]+))\s*$', param, re.I)
+            if match:
+                rels = (match.group(1) or match.group(2) or "").lower().split()
+                if "next" in rels:
+                    return candidate_url
+        i += 1
+    return None
+
+
+def _redact(text: str, token: str) -> str:
+    return text.replace(token, "[REDACTED]") if token else text
+
+
 def api_get(url: str, token: str) -> tuple[object, str | None]:
-    safe_url = url.replace(token, "[REDACTED]")
+    safe_url = _redact(url, token)
     request = urllib.request.Request(
         url,
         headers={
@@ -95,22 +200,28 @@ def api_get(url: str, token: str) -> tuple[object, str | None]:
     )
     for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
         try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+            with _SAFE_OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
                 _pace_rate_limit(response.headers)
                 payload = json.loads(response.read().decode("utf-8"))
                 return payload, response.headers.get("Link")
         except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace").replace(token, "[REDACTED]")
-            is_throttled = error.code == 429 or (
-                error.code == 403 and _is_throttled_403(error.headers, detail)
+            headers = error.headers if error.headers is not None else {}
+            detail = _redact(error.read().decode("utf-8", errors="replace"), token)
+            is_retryable = error.code in {429, 502, 503, 504} or (
+                error.code == 403 and _is_throttled_403(headers, detail)
             )
-            if is_throttled and attempt < MAX_RATE_LIMIT_RETRIES:
-                retry_after = error.headers.get("Retry-After", "")
+            if is_retryable and attempt < MAX_RATE_LIMIT_RETRIES:
+                retry_after = headers.get("Retry-After", "")
                 try:
-                    delay = max(0.0, float(retry_after))
+                    parsed_delay = float(retry_after)
+                    if not math.isfinite(parsed_delay):
+                        raise ValueError("non-finite Retry-After")
+                    delay = max(0.0, parsed_delay)
                 except ValueError:
                     try:
                         retry_date = email.utils.parsedate_to_datetime(retry_after)
+                        if retry_date.tzinfo is None:
+                            retry_date = retry_date.replace(tzinfo=datetime.timezone.utc)
                         delay = max(
                             0.0,
                             (
@@ -131,7 +242,7 @@ def api_get(url: str, token: str) -> tuple[object, str | None]:
             TimeoutError,
             json.JSONDecodeError,
         ) as error:
-            safe_error = str(error).replace(token, "[REDACTED]")
+            safe_error = _redact(str(error), token)
             raise RuntimeError(f"Canvas request failed for {safe_url}: {safe_error}") from error
     raise RuntimeError(f"Canvas rate limit retries exhausted for {safe_url}")
 
@@ -143,26 +254,23 @@ def fetch_pages(url: str, token: str) -> list[dict]:
     items = []
     visited = set()
     while url:
+        safe_url = _redact(url, token)
         if url in visited:
-            raise RuntimeError(f"Canvas pagination loop detected at {url}")
+            raise RuntimeError(f"Canvas pagination loop detected at {safe_url}")
         visited.add(url)
         payload, link_header = api_get(url, token)
         if not isinstance(payload, list) or any(
             not isinstance(item, dict) for item in payload
         ):
-            raise RuntimeError(f"Canvas returned an unexpected list payload for {url}")
+            raise RuntimeError(f"Canvas returned an unexpected list payload for {safe_url}")
         items.extend(payload)
-        next_link = None
-        for link in (link_header or "").split(","):
-            match = re.match(r'\s*<([^>]+)>\s*;\s*rel="?([^";]+)"?', link)
-            if match and match.group(2).strip() == "next":
-                next_link = match.group(1)
-                break
+        next_link = _parse_next_link(link_header)
         if next_link:
             next_url = urllib.parse.urljoin(url, next_link)
             next_origin = urllib.parse.urlsplit(next_url)
             if next_origin.scheme != "https" or next_origin.netloc != origin.netloc:
-                raise RuntimeError(f"Canvas returned an unsafe pagination URL: {next_url}")
+                safe_next = _redact(next_url, token)
+                raise RuntimeError(f"Canvas returned an unsafe pagination URL: {safe_next}")
             url = next_url
         else:
             url = ""
@@ -183,7 +291,9 @@ def fetch_courses(base_url: str, token: str) -> list[dict]:
     active_courses = [
         course
         for course in courses
-        if course.get("workflow_state") not in {"deleted", "completed"}
+        if course.get("id") is not None
+        and not course.get("access_restricted_by_date")
+        and course.get("workflow_state") not in {"deleted", "completed"}
     ]
     group_query = urllib.parse.urlencode(
         [("include[]", "assignments"), ("per_page", "100")]
@@ -198,12 +308,13 @@ def fetch_courses(base_url: str, token: str) -> list[dict]:
         course_id = course.get("id")
         if course_id is None:
             continue
+        encoded_id = urllib.parse.quote(str(course_id), safe="")
         groups_url = (
-            f"{base_url}/api/v1/courses/{course_id}/assignment_groups?"
+            f"{base_url}/api/v1/courses/{encoded_id}/assignment_groups?"
             f"{group_query}"
         )
         submissions_url = (
-            f"{base_url}/api/v1/courses/{course_id}/students/submissions?"
+            f"{base_url}/api/v1/courses/{encoded_id}/students/submissions?"
             f"{submission_query}"
         )
         course["assignment_groups"] = fetch_pages(groups_url, token)
@@ -224,6 +335,19 @@ DEFAULT_SCALE = [
     {"minimum": 60.0, "letter": "D", "qpa": 1.0},
     {"minimum": 0.0, "letter": "F", "qpa": 0.0},
 ]
+
+
+def _is_finite_number(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _nonneg_int(value: object) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
 
 
 def load_weights(weights_path: Path = WEIGHTS_PATH) -> dict:
@@ -251,14 +375,20 @@ def load_weights(weights_path: Path = WEIGHTS_PATH) -> dict:
         raise RuntimeError("weights.json must contain a non-empty 'scale' list.")
     if not isinstance(data.get("courses"), dict):
         raise RuntimeError("weights.json must contain a 'courses' object.")
+    seen_mins: set[float] = set()
     for item in data["scale"]:
         if (
             not isinstance(item, dict)
-            or not isinstance(item.get("minimum"), (int, float))
+            or not _is_finite_number(item.get("minimum"))
             or not isinstance(item.get("letter"), str)
-            or not isinstance(item.get("qpa"), (int, float))
+            or not item["letter"].strip()
+            or not _is_finite_number(item.get("qpa"))
         ):
-            raise RuntimeError("Each grade scale row needs minimum, letter, and qpa.")
+            raise RuntimeError("Each grade scale row needs finite minimum, non-empty letter, and finite qpa.")
+        min_val = float(item["minimum"])
+        if min_val in seen_mins:
+            raise RuntimeError(f"Duplicate grade scale minimum: {min_val}.")
+        seen_mins.add(min_val)
     for course_id, entry in data["courses"].items():
         if not isinstance(entry, dict):
             raise RuntimeError(f"Course entry '{course_id}' in weights.json must be an object.")
@@ -271,19 +401,17 @@ def load_weights(weights_path: Path = WEIGHTS_PATH) -> dict:
                 f"Course '{course_id}' uses legacy key 'include_in_qpa'; rename it to 'include_in_gpa' in weights.json."
             )
         if "units" in entry and (
-            isinstance(entry["units"], bool)
-            or not isinstance(entry["units"], (int, float))
-            or entry["units"] < 0
+            not _is_finite_number(entry["units"]) or entry["units"] < 0
         ):
-            raise RuntimeError(f"Course '{course_id}' units must be a number >= 0.")
+            raise RuntimeError(f"Course '{course_id}' units must be a finite number >= 0.")
         gw = entry.get("group_weights")
         if gw is not None:
             if not isinstance(gw, dict):
                 raise RuntimeError(f"Course '{course_id}' group_weights must be an object.")
             for grp_key, val in gw.items():
-                if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+                if not _is_finite_number(val) or val < 0:
                     raise RuntimeError(
-                        f"Course '{course_id}' group weight '{grp_key}' must be a number >= 0."
+                        f"Course '{course_id}' group weight '{grp_key}' must be a finite number >= 0."
                     )
     return data
 
@@ -293,7 +421,7 @@ def _is_pass_fail_course(course: dict) -> bool:
         a.get("grading_type")
         for g in course.get("assignment_groups") or []
         for a in g.get("assignments") or []
-        if a.get("published") is not False and a.get("grading_type")
+        if a.get("published") is not False and not a.get("omit_from_final_grade") and a.get("grading_type")
     ]
     return bool(grading_types) and all(
         gt in {"pass_fail", "not_graded"} for gt in grading_types
@@ -304,9 +432,10 @@ def ensure_course_entries(weights: dict, courses: list[dict]) -> tuple[bool, lis
     changed = False
     new_courses: list[str] = []
     for course in courses:
-        course_id = str(course.get("id", ""))
-        if not course_id:
+        raw_course_id = course.get("id")
+        if raw_course_id is None:
             continue
+        course_id = str(raw_course_id)
         groups = course.get("assignment_groups") or []
         course_name = course.get("name") or f"Course {course_id}"
         if course_id not in weights["courses"]:
@@ -329,20 +458,24 @@ def ensure_course_entries(weights: dict, courses: list[dict]) -> tuple[bool, lis
             new_courses.append(f"{course_name} (id={course_id}, units={0.0 if non_acad else 3.0})")
         else:
             entry = weights["courses"][course_id]
+            is_non_acad = entry.get("category") == "non_academic" or bool(entry.get("hidden"))
             if "units" not in entry:
-                entry["units"] = 3.0
+                entry["units"] = 0.0 if is_non_acad else 3.0
                 changed = True
             if "include_in_gpa" not in entry:
-                entry["include_in_gpa"] = not (
-                    entry.get("category") == "non_academic" or bool(entry.get("hidden"))
-                )
+                entry["include_in_gpa"] = not is_non_acad
                 changed = True
             if "use_custom_weights" not in entry:
                 entry["use_custom_weights"] = False
                 changed = True
-            gw = entry.setdefault("group_weights", {})
+            gw = entry.get("group_weights")
+            if gw is None:
+                gw = {}
+                entry["group_weights"] = gw
+                changed = True
             for g in groups:
-                gid = str(g.get("id", ""))
+                raw_gid = g.get("id")
+                gid = "" if raw_gid is None else str(raw_gid)
                 g_name = g.get("name") or "Assignments"
                 if gid and gid not in gw and g_name not in gw:
                     gw[gid] = float(g.get("group_weight") or 0.0)
@@ -353,10 +486,14 @@ def ensure_course_entries(weights: dict, courses: list[dict]) -> tuple[bool, lis
 def split_course_name(raw_name: str, course_code: str = "") -> tuple[str, str]:
     name = (raw_name or "").strip()
     explicit_code = (course_code or "").strip()
-    if explicit_code and name.lower().startswith(explicit_code.lower()):
-        remainder = re.sub(r"^[\s·:\-–—]+", "", name[len(explicit_code) :]).strip()
-        if remainder:
-            return explicit_code, remainder
+    if explicit_code:
+        matched = re.match(
+            rf"^{re.escape(explicit_code)}[\s·:\-–—]+(.+)$",
+            name,
+            re.IGNORECASE,
+        )
+        if matched and matched.group(1).strip():
+            return explicit_code, matched.group(1).strip()
     delimited = re.match(
         r"^([A-Za-z]{1,6}[\s.-]?\d{1,4}[A-Za-z0-9.-]*|\d{1,3}\.\d{1,4}[A-Za-z0-9.-]*)\s*(?:[·:\-–—]\s*|\s+)(.+)$",
         name,
@@ -381,15 +518,15 @@ def extract_group_and_assignments(
     for index, group in enumerate(raw_groups):
         group_id = str(group.get("id") if group.get("id") is not None else f"group-{index}")
         rules = group.get("rules") or {}
-        drop_lowest = max(0, int(group.get("drop_lowest") or 0))
-        drop_highest = max(0, int(group.get("drop_highest") or 0))
+        drop_lowest = _nonneg_int(group.get("drop_lowest"))
+        drop_highest = _nonneg_int(group.get("drop_highest"))
         never_drop = list(group.get("never_drop") or [])
         if isinstance(rules, list):
             for rule in rules:
                 if not isinstance(rule, dict):
                     continue
                 rule_type = rule.get("rule_type") or rule.get("type")
-                value = max(0, int(rule.get("value") or 0))
+                value = _nonneg_int(rule.get("value"))
                 if rule_type == "drop_lowest":
                     drop_lowest = max(drop_lowest, value)
                 elif rule_type == "drop_highest":
@@ -402,8 +539,8 @@ def extract_group_and_assignments(
                         if isinstance(item, dict) and item.get("assignment_id") is not None
                     )
         elif isinstance(rules, dict):
-            drop_lowest = max(drop_lowest, int(rules.get("drop_lowest") or 0))
-            drop_highest = max(drop_highest, int(rules.get("drop_highest") or 0))
+            drop_lowest = max(drop_lowest, _nonneg_int(rules.get("drop_lowest")))
+            drop_highest = max(drop_highest, _nonneg_int(rules.get("drop_highest")))
             never_drop.extend(rules.get("never_drop") or [])
 
         never_drop_ids = [
@@ -470,6 +607,8 @@ def extract_group_and_assignments(
                     "points_possible": points_possible,
                     "score": score,
                     "submitted": submitted,
+                    "missing": bool(submission.get("missing")),
+                    "late": bool(submission.get("late")),
                     "due_at": assignment.get("due_at"),
                     "html_url": assignment.get("html_url") or "",
                 }
@@ -511,7 +650,7 @@ def apply_custom_weights(
         grp = groups_by_id.get(rec["group_id"])
         if grp and grp["weight"] > 0:
             continue
-        if fa_key and re.match(r"^\s*(FA(?:\s*\d|\b)|Formative)", rec["name"], re.I):
+        if fa_key and re.match(r"^\s*(?:FA(?=\s*\d|\b|_)|Formative\b)", rec["name"], re.I):
             v_id = f"{course_id}:virtual-fa"
             rec["group_id"] = v_id
             virtual_groups.setdefault(
@@ -525,7 +664,7 @@ def apply_custom_weights(
                     "never_drop": [],
                 },
             )
-        elif sa_key and re.match(r"^\s*(SA(?:\s*\d|\b)|Summative)", rec["name"], re.I):
+        elif sa_key and re.match(r"^\s*(?:SA(?=\s*\d|\b|_)|Summative\b)", rec["name"], re.I):
             v_id = f"{course_id}:virtual-sa"
             rec["group_id"] = v_id
             virtual_groups.setdefault(
@@ -539,12 +678,25 @@ def apply_custom_weights(
                     "never_drop": [],
                 },
             )
-    if virtual_groups:
-        used_group_ids = {rec["group_id"] for rec in records}
-        return [g for g in groups if g["id"] in used_group_ids] + list(
-            virtual_groups.values()
+    result_groups = (
+        [g for g in groups if g["id"] in {rec["group_id"] for rec in records}]
+        + list(virtual_groups.values())
+        if virtual_groups
+        else groups
+    )
+    weight_by_id = {g["id"]: g["weight"] for g in result_groups}
+    unmatched = [
+        rec["name"]
+        for rec in records
+        if rec["score"] is not None and weight_by_id.get(rec["group_id"], 0.0) <= 0.0
+    ]
+    if unmatched:
+        print(
+            f"Warning: Course {course_id} has {len(unmatched)} graded item(s) in 0%-weight group(s): "
+            f"{', '.join(unmatched[:5])}{'...' if len(unmatched) > 5 else ''}",
+            file=sys.stderr,
         )
-    return groups
+    return result_groups
 
 
 def compute_course_percent(
@@ -566,18 +718,22 @@ def compute_course_percent(
             "drop_highest": 0,
             "never_drop": [],
         }
-        never_drop = set(grp.get("never_drop") or [])
+        never_drop = {str(x) for x in (grp.get("never_drop") or [])}
         droppable = sorted(
-            [i for i in items if i["id"] not in never_drop],
-            key=lambda i: (i["score"] / i["points_possible"]) if i["points_possible"] > 0 else 0.0,
+            [i for i in items if str(i["id"]) not in never_drop],
+            key=lambda i: (
+                (i["score"] / i["points_possible"]) if i["points_possible"] > 0 else 0.0,
+                -i["points_possible"],
+                str(i["id"]),
+            ),
         )
         max_drop = max(0, len(items) - 1)
-        n_low = min(grp.get("drop_lowest", 0), len(droppable), max_drop)
-        n_high = min(grp.get("drop_highest", 0), len(droppable) - n_low, max_drop - n_low)
-        dropped_ids = {i["id"] for i in droppable[:n_low]}
+        n_low = min(_nonneg_int(grp.get("drop_lowest")), len(droppable), max_drop)
+        n_high = min(_nonneg_int(grp.get("drop_highest")), len(droppable) - n_low, max_drop - n_low)
+        dropped_ids = {str(i["id"]) for i in droppable[:n_low]}
         if n_high > 0:
-            dropped_ids.update(i["id"] for i in droppable[-n_high:])
-        kept = [i for i in items if i["id"] not in dropped_ids]
+            dropped_ids.update(str(i["id"]) for i in droppable[-n_high:])
+        kept = [i for i in items if str(i["id"]) not in dropped_ids]
         possible = sum(i["points_possible"] for i in kept)
         if possible <= 0:
             continue
@@ -598,18 +754,22 @@ def warn_canvas_score_drift(
     course: dict,
     computed_pct: float | None,
     use_custom: bool,
-) -> None:
+) -> float | None:
     if use_custom or computed_pct is None or course.get("hide_final_grades"):
-        return
+        return None
     for enrollment in course.get("enrollments") or []:
         if enrollment.get("type") not in {"student", "StudentEnrollment", None}:
             continue
+        if enrollment.get("enrollment_state") not in {None, "active"}:
+            continue
         canvas_score = enrollment.get("computed_current_score")
-        if canvas_score is None:
+        if canvas_score is None or isinstance(canvas_score, bool):
             continue
         try:
             canvas_float = float(canvas_score)
         except (TypeError, ValueError):
+            continue
+        if not math.isfinite(canvas_float):
             continue
         if abs(computed_pct - canvas_float) > 0.15:
             name = course.get("name") or f"Course {course.get('id')}"
@@ -617,7 +777,8 @@ def warn_canvas_score_drift(
                 f"Warning: {name} computed {computed_pct:.2f}% vs Canvas {canvas_float:.2f}%.",
                 file=sys.stderr,
             )
-        break
+        return canvas_float
+    return None
 
 
 def build_payload(
@@ -644,7 +805,7 @@ def build_payload(
 
         weighted_groups = use_custom or bool(course.get("apply_assignment_group_weights"))
         computed_pct = compute_course_percent(groups, records, weighted_groups)
-        warn_canvas_score_drift(course, computed_pct, use_custom)
+        canvas_score = warn_canvas_score_drift(course, computed_pct, use_custom)
 
         term_obj = course.get("term") if isinstance(course.get("term"), dict) else {}
         term_name = (term_obj.get("name") or "").strip() or "Other"
@@ -665,6 +826,7 @@ def build_payload(
                 "units": units,
                 "include_in_gpa": include_in_gpa,
                 "weighted_groups": weighted_groups,
+                "canvas_score": canvas_score,
                 "groups": groups,
                 "assignments": records,
             }
@@ -686,7 +848,7 @@ def build_html(payload: dict, template_path: Path = TEMPLATE_PATH) -> str:
     template = template_path.read_text(encoding="utf-8")
     if "__GRADE_DATA__" not in template:
         raise RuntimeError("template.html is missing the __GRADE_DATA__ placeholder.")
-    data_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    data_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     data_json = (
         data_json.replace("&", "\\u0026")
         .replace("<", "\\u003c")
@@ -706,8 +868,14 @@ def main() -> int:
     if not base_url or not token:
         print("Set CANVAS_BASE_URL and CANVAS_TOKEN before running.", file=sys.stderr)
         return 2
-    if not base_url.startswith("https://"):
-        print("CANVAS_BASE_URL must use https://.", file=sys.stderr)
+    parsed_base = urllib.parse.urlsplit(base_url)
+    if (
+        parsed_base.scheme != "https"
+        or not parsed_base.netloc
+        or parsed_base.query
+        or parsed_base.fragment
+    ):
+        print("CANVAS_BASE_URL must be a valid https:// URL without query or fragment.", file=sys.stderr)
         return 2
     if token_expires:
         try:
@@ -734,7 +902,7 @@ def main() -> int:
         now = datetime.datetime.now(datetime.timezone.utc)
         payload = build_payload(courses, weights, token_expires, now)
         write_text_atomically(OUTPUT_PATH, build_html(payload))
-    except (RuntimeError, OSError) as error:
+    except (RuntimeError, OSError, ValueError) as error:
         print(f"Canvas grade sync failed: {error}", file=sys.stderr)
         return 1
     print(f"Built {OUTPUT_PATH.relative_to(PROJECT_ROOT)} for {len(courses)} courses.")
